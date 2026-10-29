@@ -175,45 +175,55 @@ static void pos_stranded(const rb3_sid_t *sid, const rb3_pos_t *pos, int32_t rle
 
 static void write_paf(kstring_t *out, const rb3_fmi_t *f, const rb3_swhit_t *h, const m_seq_t *s)
 {
-	int32_t k;
-	write_name(out, s);
-	rb3_sprintf_lite(out, "\t%d\t%d\t%d", s->len, h->qoff[0], h->qoff[0] + h->qlen);
+	int32_t k, p;
 	if (h->n_pos > 0) {
-		int64_t sid = h->pos[0].sid, pos = h->pos[0].pos;
-		if (f->sid) { // print with sequence names and lengths
-			int64_t clen, st, en;
-			pos_stranded(f->sid, &h->pos[0], h->rlen, &clen, &st, &en);
-			rb3_sprintf_lite(out, "\t%c\t%s\t%ld\t%ld\t%ld", "+-"[sid&1], f->sid->name[sid>>1], (long)clen, st, en);
-		} else {
-			rb3_sprintf_lite(out, "\t+\t%ld\t*\t%ld\t%ld", sid, pos, pos + h->rlen); // always on the forward strand
+		for (p = 0; p < h->n_pos; ++p) {
+			int64_t sid = h->pos[p].sid, pos = h->pos[p].pos;
+			int32_t j;
+			// Filter duplicate hits from the same reference to ensure hits are from different references
+			for (j = 0; j < p; ++j) {
+				if ((h->pos[j].sid >> 1) == (sid >> 1))
+					break;
+			}
+			if (j < p) continue;
+
+			write_name(out, s);
+			rb3_sprintf_lite(out, "\t%d\t%d\t%d", s->len, h->qoff[0], h->qoff[0] + h->qlen);
+			if (f->sid) { // print with sequence names and lengths
+				int64_t clen, st, en;
+				pos_stranded(f->sid, &h->pos[p], h->rlen, &clen, &st, &en);
+				rb3_sprintf_lite(out, "\t%c\t%s\t%ld\t%ld\t%ld", "+-"[sid&1], f->sid->name[sid>>1], (long)clen, st, en);
+			} else {
+				rb3_sprintf_lite(out, "\t+\t%ld\t*\t%ld\t%ld", sid, pos, pos + h->rlen); // always on the forward strand
+			}
+			rb3_sprintf_lite(out, "\t%d\t%d\t0", h->mlen, h->blen);
+			rb3_sprintf_lite(out, "\tAS:i:%d\tqh:i:%d\trh:i:%ld\tcg:Z:", h->score, h->n_qoff, (long)(h->hi - h->lo));
+			for (k = 0; k < h->n_cigar; ++k)
+				rb3_sprintf_lite(out, "%d%c", h->cigar[k]>>4, "MIDNSHP=X"[h->cigar[k]&0xf]);
+			rb3_sprintf_lite(out, "\tcs:Z:%s", h->cs);
+			if (h->rseq) {
+				rb3_sprintf_lite(out, "\trs:Z:");
+				for (k = 0; k < h->rlen; ++k)
+					rb3_sprintf_lite(out, "%c", "$ACGTN"[h->rseq[k]]);
+			}
+			rb3_sprintf_lite(out, "\n");
 		}
 	} else {
+		write_name(out, s);
+		rb3_sprintf_lite(out, "\t%d\t%d\t%d", s->len, h->qoff[0], h->qoff[0] + h->qlen);
 		rb3_sprintf_lite(out, "\t*\t*\t%d\t*\t*", h->rlen);
-	}
-	rb3_sprintf_lite(out, "\t%d\t%d\t0", h->mlen, h->blen);
-	rb3_sprintf_lite(out, "\tAS:i:%d\tqh:i:%d\trh:i:%ld\tcg:Z:", h->score, h->n_qoff, (long)(h->hi - h->lo));
-	for (k = 0; k < h->n_cigar; ++k)
-		rb3_sprintf_lite(out, "%d%c", h->cigar[k]>>4, "MIDNSHP=X"[h->cigar[k]&0xf]);
-	rb3_sprintf_lite(out, "\tcs:Z:%s", h->cs);
-	if (h->rseq) {
-		rb3_sprintf_lite(out, "\trs:Z:");
-		for (k = 0; k < h->rlen; ++k)
-			rb3_sprintf_lite(out, "%c", "$ACGTN"[h->rseq[k]]);
-	}
-	if (h->n_pos > 1) {
-		rb3_sprintf_lite(out, "\ta%c:Z:", f->sid? 'p' : 'q');
-		for (k = 1; k < h->n_pos; ++k) {
-			int64_t sid = h->pos[k].sid, pos = h->pos[k].pos;
-			if (f->sid) {
-				int64_t clen, st, en;
-				pos_stranded(f->sid, &h->pos[k], h->rlen, &clen, &st, &en);
-				rb3_sprintf_lite(out, "%s,%c,%ld;", f->sid->name[sid>>1], "+-"[sid&1], st);
-			} else {
-				rb3_sprintf_lite(out, "%ld,%ld;", sid, pos);
-			}
+		rb3_sprintf_lite(out, "\t%d\t%d\t0", h->mlen, h->blen);
+		rb3_sprintf_lite(out, "\tAS:i:%d\tqh:i:%d\trh:i:%ld\tcg:Z:", h->score, h->n_qoff, (long)(h->hi - h->lo));
+		for (k = 0; k < h->n_cigar; ++k)
+			rb3_sprintf_lite(out, "%d%c", h->cigar[k]>>4, "MIDNSHP=X"[h->cigar[k]&0xf]);
+		rb3_sprintf_lite(out, "\tcs:Z:%s", h->cs);
+		if (h->rseq) {
+			rb3_sprintf_lite(out, "\trs:Z:");
+			for (k = 0; k < h->rlen; ++k)
+				rb3_sprintf_lite(out, "%c", "$ACGTN"[h->rseq[k]]);
 		}
+		rb3_sprintf_lite(out, "\n");
 	}
-	rb3_sprintf_lite(out, "\n");
 }
 
 static void write_all_hits(kstring_t *out, const m_seq_t *s, const rb3_swrst_t *r, char strand, int64_t max_all_out)

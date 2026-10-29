@@ -251,10 +251,168 @@ static void sw_backtrack(void *km, const rb3_swopt_t *opt, const rb3_fmi_t *f, c
 				}
 			}
 		}
-	} else { // local mode; TODO: support split alignment
-		r->n = 1;
-		r->a = RB3_CALLOC(rb3_swhit_t, r->n);
-		sw_backtrack1(km, opt, f, g, qseq, row, best_pos, &r->a[0]);
+	} else if (r) { // local mode: find and report all hits above threshold
+		int32_t total_cells = g->n_node * n_col;
+		int32_t H0 = row[best_pos / n_col].a[best_pos % n_col].H;
+		uint64_t *peaks;
+		int32_t *max_anc = Kcalloc(km, int32_t, total_cells);
+		int32_t *max_desc = Kcalloc(km, int32_t, total_cells);
+
+		// Forward pass: compute max ancestor score
+		for (i = 1; i < g->n_node; ++i) {
+			for (int32_t j = 0; j < row[i].n; ++j) {
+				const sw_cell_t *q = &row[i].a[j];
+				uint32_t pos = i * n_col + j;
+				uint32_t pred = UINT32_MAX;
+				if (q->H_from == SW_FROM_H) pred = q->H_from_pos;
+				else if (q->H_from == SW_FROM_E) pred = q->E_from_pos;
+				else if (q->H_from == SW_FROM_F && q->F_off_set) pred = i * n_col + q->F_from_off;
+				if (pred != UINT32_MAX && pred < (uint32_t)total_cells) {
+					int32_t pr = pred / n_col, pc = pred % n_col;
+					if (pr < g->n_node && pc < row[pr].n) {
+						int32_t sc = row[pr].a[pc].H;
+						if (max_anc[pred] > sc) sc = max_anc[pred];
+						max_anc[pos] = sc;
+					}
+				}
+			}
+		}
+
+		// Backward pass: compute max descendant score
+		for (i = g->n_node - 1; i >= 1; --i) {
+			for (int32_t j = 0; j < row[i].n; ++j) {
+				const sw_cell_t *q = &row[i].a[j];
+				uint32_t pos = i * n_col + j;
+				uint32_t pred = UINT32_MAX;
+				if (q->H_from == SW_FROM_H) pred = q->H_from_pos;
+				else if (q->H_from == SW_FROM_E) pred = q->E_from_pos;
+				else if (q->H_from == SW_FROM_F && q->F_off_set) pred = i * n_col + q->F_from_off;
+				if (pred != UINT32_MAX && pred < (uint32_t)total_cells) {
+					int32_t sc = q->H;
+					if (max_desc[pos] > sc) sc = max_desc[pos];
+					if (sc > max_desc[pred]) max_desc[pred] = sc;
+				}
+			}
+		}
+
+		uint8_t *is_peak = Kcalloc(km, uint8_t, total_cells);
+		int32_t n_peaks = 0;
+		for (i = 1; i < g->n_node; ++i) {
+			for (int32_t j = 0; j < row[i].n; ++j) {
+				const sw_cell_t *q = &row[i].a[j];
+				uint32_t pos = i * n_col + j;
+				if (!q->flt && q->H_from == SW_FROM_H && q->H >= opt->min_sc &&
+				    (opt->e2e_drop < 0 || H0 - q->H <= opt->e2e_drop)) {
+					if (max_anc[pos] <= q->H && max_desc[pos] <= q->H) {
+						is_peak[pos] = 1;
+						++n_peaks;
+					}
+				}
+			}
+		}
+		kfree(km, max_anc);
+		kfree(km, max_desc);
+
+		if (n_peaks == 0) {
+			kfree(km, is_peak);
+			r->n = 0; r->a = 0;
+			return;
+		}
+
+		peaks = Kmalloc(km, uint64_t, n_peaks);
+		int32_t p_idx = 0;
+		for (i = 1; i < g->n_node; ++i) {
+			for (int32_t j = 0; j < row[i].n; ++j) {
+				const sw_cell_t *q = &row[i].a[j];
+				uint32_t pos = i * n_col + j;
+				if (is_peak[pos])
+					peaks[p_idx++] = (uint64_t)q->H << 32 | pos;
+			}
+		}
+		kfree(km, is_peak);
+		ks_heapsort_rb3_64(n_peaks, peaks);
+
+		int32_t m_hits = 16, n_hits = 0;
+		rb3_swhit_t *hits = RB3_CALLOC(rb3_swhit_t, m_hits);
+		int64_t tot_pos = 0;
+
+		for (i = 0; i < n_peaks; ++i) {
+			uint32_t pos = (uint32_t)peaks[i];
+			rb3_swhit_t thit;
+			memset(&thit, 0, sizeof(thit));
+			sw_backtrack1(km, opt, f, g, qseq, row, pos, &thit);
+
+			if (f->ssa) {
+				int64_t diff = thit.hi - thit.lo;
+				int64_t n;
+				if (opt->max_pos > 0) {
+					int64_t rem = opt->max_pos - tot_pos;
+					if (rem <= 0) {
+						free(thit.rseq); free(thit.cigar); free(thit.cs); free(thit.qoff);
+						break;
+					}
+					n = rem < diff? rem : diff;
+				} else {
+					int64_t lim = f->acc[1] > 0 && f->acc[1] / 2 > 1000? f->acc[1] / 2 : 1000;
+					n = diff < lim? diff : lim;
+				}
+				if (n < 1) n = 1;
+				if (n > INT32_MAX) n = INT32_MAX;
+				thit.pos = RB3_CALLOC(rb3_pos_t, n);
+				thit.n_pos = rb3_ssa_multi(km, f, f->ssa, thit.lo, thit.hi, n, thit.pos);
+			}
+
+			int is_dup = 0;
+			int32_t qst = thit.qoff[0], qen = qst + thit.qlen;
+			for (int32_t j = 0; j < n_hits; ++j) {
+				rb3_swhit_t *eh = &hits[j];
+				int32_t eqst = eh->qoff[0], eqen = eqst + eh->qlen;
+				int32_t st = qst > eqst? qst : eqst;
+				int32_t en = qen < eqen? qen : eqen;
+				int32_t o_q = en > st? en - st : 0;
+				int32_t min_qlen = thit.qlen < eh->qlen? thit.qlen : eh->qlen;
+				if (o_q > 0.5 * min_qlen) {
+					if (f->ssa && thit.n_pos > 0 && eh->n_pos > 0) {
+						int match_ref = 0;
+						for (int p1 = 0; p1 < thit.n_pos; ++p1) {
+							for (int p2 = 0; p2 < eh->n_pos; ++p2) {
+								if ((thit.pos[p1].sid >> 1) == (eh->pos[p2].sid >> 1)) {
+									match_ref = 1;
+									break;
+								}
+							}
+							if (match_ref) break;
+						}
+						if (match_ref) {
+							is_dup = 1;
+							break;
+						}
+					} else if (!f->ssa) {
+						if (thit.lo < eh->hi && eh->lo < thit.hi) {
+							is_dup = 1;
+							break;
+						}
+					}
+				}
+			}
+
+			if (!is_dup) {
+				if (n_hits == m_hits) {
+					m_hits <<= 1;
+					hits = RB3_REALLOC(rb3_swhit_t, hits, m_hits);
+				}
+				hits[n_hits++] = thit;
+				if (opt->max_pos > 0 && f->ssa) {
+					tot_pos += thit.n_pos;
+					if (tot_pos >= opt->max_pos) break;
+				}
+			} else {
+				free(thit.rseq); free(thit.cigar); free(thit.cs); free(thit.qoff); free(thit.pos);
+			}
+		}
+		kfree(km, peaks);
+		r->n = n_hits;
+		r->a = RB3_REALLOC(rb3_swhit_t, hits, n_hits > 0? n_hits : 1);
 	}
 }
 
@@ -549,10 +707,21 @@ void rb3_sw(void *km, const rb3_swopt_t *opt, const rb3_fmi_t *f, int len, const
 		int32_t k;
 		for (k = 0; k < rst->n; ++k) {
 			rb3_swhit_t *hit = &rst->a[k];
-			int32_t n = rest > 0? rest : 1;
+			int64_t diff = hit->hi - hit->lo;
+			int64_t n;
+			if (rest > 0) {
+				n = rest < diff? rest : diff;
+			} else if (opt->max_pos <= 0) {
+				int64_t lim = f->acc[1] > 0 && f->acc[1] / 2 > 1000? f->acc[1] / 2 : 1000;
+				n = diff < lim? diff : lim;
+			} else {
+				n = 1;
+			}
+			if (n < 1) n = 1;
+			if (n > INT32_MAX) n = INT32_MAX;
 			hit->pos = RB3_CALLOC(rb3_pos_t, n);
 			hit->n_pos = rb3_ssa_multi(km, f, f->ssa, hit->lo, hit->hi, n, hit->pos);
-			rest -= hit->n_pos;
+			if (rest > 0) rest -= hit->n_pos;
 		}
 	}
 	rb3_dawg_destroy(km, g); // this doesn't deallocate q
