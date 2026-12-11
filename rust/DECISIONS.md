@@ -389,3 +389,145 @@ user's flags incl. -N1024 -t1: 261s/14.4GB, correct full-length hit —
 genuinely dense candidate sets at N=1024), and with default -N25 the same
 query/flags take 5.9s/420MB with identical output. Batteries pass
 (battery3 -n2 flake pre-existing).
+
+## ADR-028: Multi-hit output for sw2/sw3/sw4 (iterative chaining)
+Status: accepted (2026-12-10)
+Context: User reported Rust sw emits only the top hit where the C fork
+emits many. Legacy `sw` already matches C multi-hit behavior exactly
+(verified byte-identical incl. repetitive 322MB case, ADR-017); the gap
+was sw2/sw3/sw4, designed best-chain-only (ADR-017).
+Decision: minidp now extracts multiple chains (iterative best-chain per
+stored seq, anchors removed per round, <=10/sid, <=200 candidates by
+chain score), builds a hit per chain, sorts by DP score, dedups with the
+fork rule (query overlap > 1/2 min qlen AND shared stored seq), caps
+kept hits at -p when >0 (each hit carries one position; default cap
+1000). Seeding acceptance now also requires >=64 searched seeds so short
+reads populate enough loci. Occurrence cap defaults to 256 (from -p);
+raising -p lifts it but requires the .len.gz sidecar (existing -p gate).
+Consequences: repetitive queries emit up to 200 hits/query in sw2/sw3/sw4
+(q1 with -p100000: 200 hits, 12s single-thread locate cost on 1000-copy
+ref); unique-locus queries unchanged (1 hit). Batteries pass.
+
+## ADR-029: sw2/sw3/sw4 sensitivity fix for ~65% identity (vp4-like misses)
+Status: accepted (2026-12-10)
+Context: User reported sw2/sw3/sw4 miss a BLASTN hit (vp4, 64.5% identity
+over 2.1kb) that legacy sw finds. Reproduction (uniform-divergence
+synthetic, harder than the real conserved-block case): sw2 anchored the
+query (37 anchors, DP ran) but rejected the hit. Three stacked causes:
+(1) hit acceptance required global DP score >= min_sc, which is negative
+at 64.5% identity under match2/mis4 although the chained alignment is
+real; (2) SMEM fallback used min_len=19 (opt default), above the expected
+longest exact match (~17bp); (3) k=15 minimizer seeds are near-absent at
+this divergence (expected <1 true anchor).
+Decision: accept hits on chain score >=40 as minimap2 does (DP score gate
+only rejects when both are weak); SMEM fallback min_len=11; add k=11/w=4
+minimizer retry seeding (nested density levels) when k=15+SMEM fail and
+the read was not abstained. Backward search parameterized by k.
+Consequences: vp4-like synthetic now found by sw2/sw3/sw4 at the correct
+locus (full-length); 70% sweep sensitivity unchanged (71/100, gate-bound);
+<=50% abstention speed unchanged (retry skipped when abstained);
+batteries pass. Legacy sw unchanged (still finds the real vp4 via DP).
+
+## ADR-030: User scoring parameters (-A/-B/-O/-E) for sw2/sw3/sw4
+Status: accepted (2026-12-10)
+Context: sw2/sw3/sw4 hardcoded minimap2 scoring (match2/mis4/gaps) and
+ignored -A/-B/-O/-E, unlike legacy sw. Search parses them into SwOpt.
+Decision: SwOpt gains score_mask (bits for -A/-B/-O/-E explicitly set).
+minidp resolves per-parameter: set values used as-is, unset fall back to
+minimap2 defaults (2/4/4/2); sw2 second gap piece = open+20/ext1.
+Anchor-span scoring uses resolved match. WFA/WFA2 penalty transform
+generalized to odd match scores via doubled (scaled) penalties with
+score recovery (match*(m+n)-penalty)/2; even-match path unchanged.
+Legacy sw ignores score_mask (byte-identical outputs).
+Consequences: `sw2 -A5 -B4 -O10 -E6` etc. now take effect in all three
+seed-chain aligners (verified on vp4-like case, correct locus, scores in
+user scale); defaults unchanged when flags unset. Help text updated.
+
+## ADR-031: -z Z-drop end extension for sw2/sw3/sw4 (legacy sw unchanged)
+Status: accepted (2026-12-10)
+Context: User asked for BLASTN-xdrop_gap/minimap2-Z-drop-like behaviour in
+sw2-sw4 via `-z` (e.g. `sw2 -z 100`); legacy sw must stay C-identical.
+Decision: SwOpt.zdrop (default -1 = off). Parser accepts -z for all
+commands but non-sw2/3/4 algos reject it as unknown option (preserving C
+behaviour). When -z >= 0, minidp end extensions use a new local-extension
+mode of the scalar KSW2 kernel (best-cell tracking per row, stop when
+best - row_best > zdrop + drift*e2, traceback from best cell; verified vs
+brute-force semi-global DP): left end via reversed-tail local DP, right
+end via forward LF-inverse extraction + local DP. Inter-anchor segments
+keep the chosen kernel (KSW2/WFA/WFA2 global DP) as in minimap2.
+Consequences: demo q2/q6 right ends extend to exact truth ends under -z
+(was clipped at last anchor); divergent tails trim by dropoff (vp4-like
+synthetic trims both ends at -z100, as minimap2 would). Default (no -z)
+outputs unchanged. Batteries pass.
+
+## ADR-032: Fix reversed-tail op flip in Z-drop left extension (panic)
+Status: accepted (2026-12-10)
+Context: `sw2 -z500 -A5 -B4 -O10 -E6` panicked (index OOB in build_cs:
+query index 2028 > len 2027) and sw3/sw4 emitted nothing; worker-thread
+panic aborting the batch looked like "hits not found". Root cause: the
+left-extension flip swapped insert/delete ops when reversing the reversed
+DP ops back to forward orientation. Reversing alignment direction only
+reverses op order; consuming reversed-query still consumes query (op1)
+and reversed-ref still consumes ref (op2). The swap made flipped ops
+consume rc query bases instead of qc, overrunning qseq in build_cs
+whenever the left tail was gap-heavy (custom scoring + larger zdrop
+exposed it; -z100 demo cases happened not to overrun but had wrong I/D
+in the left segment).
+Decision: flip = reverse order only, no op swap.
+Consequences: -z500 with custom scoring now finds vp4-like and vp7-like
+hits at correct loci in sw2/sw3/sw4; SAM mode parses; defaults unchanged.
+
+## ADR-033: Wire -k as seed k-mer size for sw2/sw3/sw4
+Status: accepted (2026-12-10)
+Context: -k (SwOpt.end_len) was silently ignored by sw2/sw3/sw4 (seed
+k was hard-coded 15): -k17 and -k32 produced identical output.
+Decision: SwOpt.k_set tracks explicit -k. minidp seed_k = clamp(-k,5,31)
+when k_set (else 15), seed_w = 4 for k<=12 else 10; backward search and
+anchor spans use seed_k; right-end probe uses the winning pool's k.
+Explicit -k also raises SMEM fallback min_len to seed_k and disables the
+k=11 rescue retry (short-seed rescues would defeat the requested
+trade-off). Legacy sw semantics of -k (end_len) unchanged.
+Consequences: -k now trades sensitivity for speed as expected
+(vp4-like @64.5%: found at k11/k15, missed at k17/k32; demo loci
+unchanged with k-dependent ends; H100-long -k32 0.89s 100/100 mapped).
+Defaults unchanged when -k unset. Batteries pass.
+
+## ADR-034: -k affects only primary minimizer seeding in sw2/sw3/sw4
+Status: accepted (2026-12-10, supersedes coupling parts of ADR-033)
+Context: User principle: "-k kmer should only affect seed steps not DP
+steps". ADR-033 also coupled -k to SMEM fallback length, k=11 retry
+eligibility, and right-end probe length.
+Decision: decouple. seed_k now feeds only the primary minimizer pass
+(sketch w derivation, backward search, anchor spans). SMEM fallback
+always uses clamp(-l,5,11); k=11 retry always available when chain<40
+and not abstained; right-end probe always k=15. DP kernels/params
+(KSW2/WFA/WFA2 scoring, bands, chaining thresholds) never read seed_k.
+Consequences: -k visibly changes primary-seed anchor sets (demo ends,
+vp7 ends 726->721->697 for k15/17/32; H100-long -k32 0.78s 100/100 same
+loci) while hard-case sensitivity is preserved by the independent
+fallbacks (vp4-like found at all k). Defaults unchanged.
+
+## ADR-035: seg_bw clamp-panic guard + wide-band retry (latent bug)
+Status: accepted (2026-12-10)
+Context: seg_bw's cell-budget branch could call clamp(min>max) when the
+segment length difference exceeded 500 and cells > 8M (panic), and
+global segments with |len diff| > bw returned NEG scores that polluted
+hit scores. Found while auditing bandwidth vs -z independence.
+Decision: budget reduction only when the floor (max(base,50)) <= bw;
+seg_align retries with an uncapped wide band when a kernel reports NEG
+(unreachable end diagonal). Unit test pins seg_bw behavior.
+Consequences: no behavioral change on normal segments (loci/scores
+unchanged, batteries pass); pathological long-diff segments no longer
+panic or poison hit scores.
+
+## ADR-036: -w seed window size for sw2/sw3/sw4
+Status: accepted (2026-12-10)
+Context: User asked how to set -w (minimap2 sketch window) in the Rust
+version; previously -w only fed hapdiv_w and seed_w was derived from k.
+Decision: SwOpt.seed_w (-1 = unset) set by the -w arm alongside hapdiv_w.
+minidp uses it (clamped 1..200) for the primary minimizer sketch only;
+unset derives w=4 (k<=12) else 10. SMEM/k11/probe seeding unchanged
+(ADR-034 independence). Legacy sw and hapdiv semantics of -w unchanged.
+Consequences: `sw2 -w40` sketches ~3.7x fewer candidates on H100-long
+(363k->97k) with anchors/loci preserved (5566 anchors, 100/100 mapped,
+seed+locate 1.38->1.25s CPU); vp4-like still found via fallbacks.

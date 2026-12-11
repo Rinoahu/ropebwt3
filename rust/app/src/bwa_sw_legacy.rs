@@ -36,6 +36,15 @@ pub struct SwOpt {
     pub gap_open: i32,
     pub gap_ext: i32,
     pub r2cache_size: i32,
+    /// Bits 1/2/4/8: -A/-B/-O/-E explicitly set (minidp scoring override).
+    pub score_mask: u8,
+    /// Z-drop score for seed-chain end extension (-z); -1 = off.
+    pub zdrop: i32,
+    /// True when -k was explicitly given (seed k-mer size for sw2-sw4;
+    /// end_len for legacy sw).
+    pub k_set: bool,
+    /// Seed window size for sw2-sw4 sketching (-w); -1 = derive from seed_k.
+    pub seed_w: i32,
 }
 
 impl Default for SwOpt {
@@ -53,6 +62,10 @@ impl Default for SwOpt {
             gap_open: 5,
             gap_ext: 2,
             r2cache_size: 0x10000,
+            score_mask: 0,
+            zdrop: -1,
+            k_set: false,
+            seed_w: -1,
         }
     }
 }
@@ -214,7 +227,12 @@ fn backtrack1_core(
     len_only: bool,
 ) -> i32 {
     let n_col_u = n_col as u32;
-    hit.score = matrix[phys(row_offsets, (pos_in / n_col_u) as usize, (pos_in % n_col_u) as usize)].h;
+    hit.score = matrix[phys(
+        row_offsets,
+        (pos_in / n_col_u) as usize,
+        (pos_in % n_col_u) as usize,
+    )]
+    .h;
     hit.n_cigar = 0;
     hit.rlen = 0;
     hit.qlen = 0;
@@ -507,8 +525,17 @@ fn sw_backtrack_legacy(
                     backtrack1(opt, f, g, qseq, matrix, row_offsets, pos, hit);
                     cnt += 1;
                 } else if let Some(hd) = a.as_deref_mut() {
-                    let mut ed =
-                        backtrack1_core(opt, f, g, matrix, row_offsets, opt.n_best, pos, &mut tmp, true);
+                    let mut ed = backtrack1_core(
+                        opt,
+                        f,
+                        g,
+                        matrix,
+                        row_offsets,
+                        opt.n_best,
+                        pos,
+                        &mut tmp,
+                        true,
+                    );
                     if ed > hd.max_ed {
                         hd.max_ed = ed;
                     }
@@ -525,7 +552,12 @@ fn sw_backtrack_legacy(
     let Some(r) = r else { return };
     let n_node = g.nodes.len();
     let total_cells = matrix.len();
-    let h0 = matrix[phys(row_offsets, (best_pos as usize) / n_col, (best_pos as usize) % n_col)].h;
+    let h0 = matrix[phys(
+        row_offsets,
+        (best_pos as usize) / n_col,
+        (best_pos as usize) % n_col,
+    )]
+    .h;
     let pred_of = |q: &SwCell, i: usize| -> u32 {
         if q.h_from == FROM_H {
             q.h_from_pos
@@ -564,7 +596,11 @@ fn sw_backtrack_legacy(
             let pos = row_offsets[i] + j;
             let pred = pred_of(&q, i);
             if pred != u32::MAX && (pred as usize) < n_node * n_col {
-                let pp = phys(row_offsets, (pred as usize) / n_col, (pred as usize) % n_col);
+                let pp = phys(
+                    row_offsets,
+                    (pred as usize) / n_col,
+                    (pred as usize) % n_col,
+                );
                 let mut sc = q.h;
                 if max_desc[pos] > sc {
                     sc = max_desc[pos];
@@ -960,7 +996,18 @@ fn sw_core_legacy(
         }
     }
     if best_score >= opt.min_sc {
-        sw_backtrack_legacy(opt, f, g, qseq, &matrix, &row_offsets, &row_n, best_pos, rst, anno);
+        sw_backtrack_legacy(
+            opt,
+            f,
+            g,
+            qseq,
+            &matrix,
+            &row_offsets,
+            &row_n,
+            best_pos,
+            rst,
+            anno,
+        );
     }
 }
 

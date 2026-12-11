@@ -712,7 +712,7 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
     loop {
         let c = o.next(
             argv,
-            b"Ll:c:t:K:MdN:A:B:O:E:C:m:k:uj:ey:a:w:p:bg:",
+            b"Ll:c:t:K:MdN:A:B:O:E:C:m:k:uj:ey:a:w:z:p:bg:",
             Some(LONG_OPTS),
         );
         if c < 0 {
@@ -727,7 +727,9 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
             b'w' => {
                 opt.algo = Algo::Hapdiv;
                 opt.hapdiv_w = log::c_atoi(o.arg_bytes());
+                opt.swo.seed_w = opt.hapdiv_w;
             }
+            b'z' => opt.swo.zdrop = log::c_atoi(o.arg_bytes()),
             b'd' => {
                 opt.algo = Algo::Sw;
                 load_flag |= 0x2 | 0x4;
@@ -749,13 +751,28 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
             }
             b'N' => opt.swo.n_best = log::c_atoi(o.arg_bytes()),
             b'M' => load_flag |= 0x1,
-            b'A' => opt.swo.match_ = log::c_atoi(o.arg_bytes()),
-            b'B' => opt.swo.mis = log::c_atoi(o.arg_bytes()),
-            b'O' => opt.swo.gap_open = log::c_atoi(o.arg_bytes()),
-            b'E' => opt.swo.gap_ext = log::c_atoi(o.arg_bytes()),
+            b'A' => {
+                opt.swo.match_ = log::c_atoi(o.arg_bytes());
+                opt.swo.score_mask |= 1;
+            }
+            b'B' => {
+                opt.swo.mis = log::c_atoi(o.arg_bytes());
+                opt.swo.score_mask |= 2;
+            }
+            b'O' => {
+                opt.swo.gap_open = log::c_atoi(o.arg_bytes());
+                opt.swo.score_mask |= 4;
+            }
+            b'E' => {
+                opt.swo.gap_ext = log::c_atoi(o.arg_bytes());
+                opt.swo.score_mask |= 8;
+            }
             b'C' => opt.swo.r2cache_size = log::parse_num(o.arg_bytes()) as i32,
             b'm' => opt.swo.min_sc = log::c_atoi(o.arg_bytes()),
-            b'k' => opt.swo.end_len = log::c_atoi(o.arg_bytes()),
+            b'k' => {
+                opt.swo.end_len = log::c_atoi(o.arg_bytes());
+                opt.swo.k_set = true;
+            }
             b'j' => opt.swo.min_mem_len = log::c_atoi(o.arg_bytes()),
             b'e' => {
                 opt.swo.flag |= bwa_sw_legacy::SWF_E2E;
@@ -819,6 +836,12 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
         opt.swo.end_len = 1;
     } else if argv0 == b"mem" && opt.max_pos > 0 {
         load_flag |= 0x2 | 0x4;
+    }
+    if opt.swo.zdrop >= 0 && !matches!(opt.algo, Algo::Sw2 | Algo::Sw3 | Algo::Sw4) {
+        // -z is only implemented for the seed-chain aligners; legacy sw/mem
+        // keep C behaviour (unknown option).
+        log::elog(b"ERROR: unknown option\n");
+        return 1;
     }
     if opt.algo == Algo::Hapdiv {
         opt.swo.flag |= bwa_sw_legacy::SWF_E2E | bwa_sw_legacy::SWF_HAPDIV;
@@ -947,12 +970,12 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
             log::elog(format!("Algorithm ({algo_name}):\n").as_bytes());
             log::elog(
                 format!(
-                    "  minimizer seeds (k=15,w=10, density-escalated) -> colinear chaining ->\n  {dp_desc}; best chain only, one PAF hit per query.\n"
+                    "  minimizer seeds (k=15,w=10, density-escalated) -> colinear chaining ->\n  {dp_desc}; multiple hits per query (score-ordered, deduped; -p caps hit count).\n"
                 )
                 .as_bytes(),
             );
             log::elog(
-                b"  Requires the <idx>.ssa sidecar (see `ssa` command); DP scoring is fixed\n  (match 2, mismatch 4; gaps 4/2 + 24/1 for sw2, 4/2 for sw3/sw4).\n",
+                b"  Requires the <idx>.ssa sidecar (see `ssa` command); DP scoring defaults\n  to match 2, mismatch 4, gaps 4/2 + 24/1 (sw2) / 4/2 (sw3/sw4),\n  overridable per-parameter with -A/-B/-O/-E (sw2 second piece: open+20, ext 1).\n",
             );
             log::elog(
                 format!(
@@ -971,11 +994,61 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
                 )
                 .as_bytes(),
             );
+            {
+                let ea = if opt.swo.score_mask & 1 != 0 {
+                    opt.swo.match_
+                } else {
+                    2
+                };
+                let eb = if opt.swo.score_mask & 2 != 0 {
+                    opt.swo.mis
+                } else {
+                    4
+                };
+                let eo = if opt.swo.score_mask & 4 != 0 {
+                    opt.swo.gap_open
+                } else {
+                    4
+                };
+                let ee = if opt.swo.score_mask & 8 != 0 {
+                    opt.swo.gap_ext
+                } else {
+                    2
+                };
+                log::elog(format!("  -A INT      match score [{ea}]\n").as_bytes());
+                log::elog(format!("  -B INT      mismatch penalty [{eb}]\n").as_bytes());
+                log::elog(format!("  -O INT      gap open penalty [{eo}]\n").as_bytes());
+                log::elog(format!("  -E INT      gap extension penalty [{ee}]\n").as_bytes());
+                let ek = if opt.swo.k_set {
+                    opt.swo.end_len.clamp(5, 31)
+                } else {
+                    15
+                };
+                log::elog(format!("  -k INT      seed k-mer size [{ek}]\n").as_bytes());
+                let ew = if opt.swo.seed_w >= 1 {
+                    opt.swo.seed_w.min(200)
+                } else if ek <= 12 {
+                    4
+                } else {
+                    10
+                };
+                log::elog(format!("  -w INT      seed window size [{ew}]\n").as_bytes());
+            }
             log::elog(b"  -p INT      seed occurrence cap (max positions per seed)\n");
             log::elog(b"  -b          align both strands\n");
             log::elog(b"  -u          write unmapped queries to PAF\n");
             log::elog(b"  --seq       write reference sequence to the rs tag\n");
             log::elog(b"  --no-ssa    ignore the sampled suffix array (no hits without it)\n");
+            {
+                let zd = if opt.swo.zdrop < 0 {
+                    "off".to_string()
+                } else {
+                    opt.swo.zdrop.to_string()
+                };
+                log::elog(
+                    format!("  -z INT      Z-drop score for end extension [{zd}]\n").as_bytes(),
+                );
+            }
             log::elog(
                 b"  --sam       output SAM (with @HD/@SQ header; requires .len.gz sidecar)\n",
             );

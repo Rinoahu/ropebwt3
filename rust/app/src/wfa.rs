@@ -147,11 +147,24 @@ pub fn align_global_wfa(q: &[u8], r: &[u8], p: &WfaParams) -> (i32, Vec<(u8, u32
         let op = if n > 0 && m == 0 { 1 } else { 2 };
         return (score, vec![(op, l as u32)]);
     }
-    debug_assert!(p.match_ % 2 == 0);
-    let mis_pen = p.match_ + p.mis;
-    let ambi_pen = p.match_ + p.ambi;
-    let ext = p.e + p.match_ / 2;
-    let open = p.q + ext; // first gap step cost
+    // Penalty units: unscaled when match is even; doubled (scaled)
+    // otherwise so gap/mismatch penalties stay integral for odd match.
+    let scaled = p.match_ % 2 != 0;
+    let (mis_pen, ambi_pen, ext, open) = if scaled {
+        (
+            2 * (p.match_ + p.mis),
+            2 * (p.match_ + p.ambi),
+            2 * p.e + p.match_,
+            2 * p.q + 2 * p.e + p.match_,
+        )
+    } else {
+        (
+            p.match_ + p.mis,
+            p.match_ + p.ambi,
+            p.e + p.match_ / 2,
+            p.q + p.e + p.match_ / 2,
+        )
+    };
     let cap = (m + n) * (open + mis_pen) + mis_pen * m.min(n) + 64;
     // state ids: 0=M, 1=I (query-gap), 2=D (ref-gap)
     let mut scr = SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
@@ -399,7 +412,11 @@ pub fn align_global_wfa(q: &[u8], r: &[u8], p: &WfaParams) -> (i32, Vec<(u8, u32
         }
         ops.push((op, 1));
     }
-    let score = p.match_ * (m + n) / 2 - final_pen;
+    let score = if scaled {
+        (p.match_ * (m + n) - final_pen) / 2
+    } else {
+        p.match_ * (m + n) / 2 - final_pen
+    };
     (score, ops)
 }
 
@@ -733,10 +750,22 @@ unsafe fn align_global_wfa2_avx2(q: &[u8], r: &[u8], p: &WfaParams) -> (i32, Vec
         let op = if n > 0 && m == 0 { 1 } else { 2 };
         return (score, vec![(op, l as u32)]);
     }
-    let mis_pen = p.match_ + p.mis;
-    let ambi_pen = p.match_ + p.ambi;
-    let ext = p.e + p.match_ / 2;
-    let open = p.q + ext;
+    let scaled = p.match_ % 2 != 0;
+    let (mis_pen, ambi_pen, ext, open) = if scaled {
+        (
+            2 * (p.match_ + p.mis),
+            2 * (p.match_ + p.ambi),
+            2 * p.e + p.match_,
+            2 * p.q + 2 * p.e + p.match_,
+        )
+    } else {
+        (
+            p.match_ + p.mis,
+            p.match_ + p.ambi,
+            p.e + p.match_ / 2,
+            p.q + p.e + p.match_ / 2,
+        )
+    };
     let cap = (m + n) * (open + mis_pen) + mis_pen * m.min(n) + 64;
     let mut scr = SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
     // waves retained for reuse across calls (entries recomputed per pen)
@@ -1062,6 +1091,10 @@ unsafe fn align_global_wfa2_avx2(q: &[u8], r: &[u8], p: &WfaParams) -> (i32, Vec
         }
         ops.push((op, 1));
     }
-    let score = p.match_ * (m + n) / 2 - final_pen;
+    let score = if scaled {
+        (p.match_ * (m + n) - final_pen) / 2
+    } else {
+        p.match_ * (m + n) / 2 - final_pen
+    };
     (score, ops)
 }

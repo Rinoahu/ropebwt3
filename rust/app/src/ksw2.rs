@@ -22,7 +22,7 @@ pub struct KswParams {
     pub bw: i32,
 }
 
-const NEG: i32 = -1_000_000_000;
+pub(crate) const NEG: i32 = -1_000_000_000;
 
 fn subst(q: u8, r: u8, p: &KswParams) -> i32 {
     if q == r && q != 5 {
@@ -63,19 +63,43 @@ thread_local! {
 /// (score, merged ops in forward order). Caller should ensure
 /// bw >= |n - m| for the end cell to be reachable.
 fn align_global_scalar(q: &[u8], r: &[u8], p: &KswParams) -> (i32, Vec<(u8, u32)>) {
+    let (s, ops, _, _) = align_banded(q, r, p, None);
+    (s, ops)
+}
+
+/// Local extension from corner (0,0) with Z-drop: tracks the best cell
+/// per anti-diagonal row and stops when the row best falls more than
+/// `zdrop + drift*e2` below the global best (minimap2 `ksw_apply_zdrop`
+/// semantics). Returns (score, ops, q_consumed, r_consumed) for the
+/// best-scoring prefix alignment from the corner.
+pub fn align_extend_local(
+    q: &[u8],
+    r: &[u8],
+    p: &KswParams,
+    zdrop: i32,
+) -> (i32, Vec<(u8, u32)>, usize, usize) {
+    align_banded(q, r, p, Some((zdrop, p.e2)))
+}
+
+fn align_banded(
+    q: &[u8],
+    r: &[u8],
+    p: &KswParams,
+    local: Option<(i32, i32)>,
+) -> (i32, Vec<(u8, u32)>, usize, usize) {
     let m = r.len() as i32;
     let n = q.len() as i32;
     let bw = p.bw.max(0);
     let end_d = n - m;
-    if end_d.abs() > bw {
-        return (NEG, Vec::new());
+    if local.is_none() && end_d.abs() > bw {
+        return (NEG, Vec::new(), 0, 0);
     }
+    let band_center = if local.is_some() { 0 } else { end_d };
     let w = (2 * bw + 1) as usize;
     let rows = (m + 1) as usize;
     let cells = rows * w;
     let mut scr = SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
     scr.ch.resize(cells, 0);
-    scr.ch[..cells].fill(0);
     scr.h_prev.resize(w, NEG);
     scr.h_cur.resize(w, NEG);
     scr.e_cur.resize(w, NEG);
@@ -87,8 +111,10 @@ fn align_global_scalar(q: &[u8], r: &[u8], p: &KswParams) -> (i32, Vec<(u8, u32)
     scr.h_prev.fill(NEG);
     scr.f_prev.fill(NEG);
     scr.f2_prev.fill(NEG);
-    let dlo = (-bw).max(end_d - bw);
-    let dhi = bw.min(end_d + bw);
+    let dlo = (-bw).max(band_center - bw);
+    let dhi = bw.min(band_center + bw);
+    let mut best_score: i32 = 0;
+    let (mut best_i, mut best_j) = (0i32, 0i32);
     // Row-major banded DP with rolling scores; choices kept per cell.
     for i in 0..=m {
         scr.h_cur.fill(NEG);
@@ -102,6 +128,7 @@ fn align_global_scalar(q: &[u8], r: &[u8], p: &KswParams) -> (i32, Vec<(u8, u32)
             if j >= 0 && j <= n {
                 let di = (d + bw) as usize;
                 let id = (i as usize) * w + di;
+                let mut chb: u8 = 0;
                 // E / Ẽ: consume query, from the left (same row, d-1).
                 if j > 0 && d > dlo {
                     let hl = scr.h_cur[di - 1];
@@ -109,18 +136,16 @@ fn align_global_scalar(q: &[u8], r: &[u8], p: &KswParams) -> (i32, Vec<(u8, u32)
                         let el = scr.e_cur[di - 1];
                         if hl - p.q1 >= el {
                             scr.e_cur[di] = hl - p.q1 - p.e1;
-                            scr.ch[id] |= 0;
                         } else {
                             scr.e_cur[di] = el - p.e1;
-                            scr.ch[id] |= 1 << 3;
+                            chb |= 1 << 3;
                         }
                         let el2 = scr.e2_cur[di - 1];
                         if hl - p.q2 >= el2 {
                             scr.e2_cur[di] = hl - p.q2 - p.e2;
-                            scr.ch[id] |= 0;
                         } else {
                             scr.e2_cur[di] = el2 - p.e2;
-                            scr.ch[id] |= 1 << 5;
+                            chb |= 1 << 5;
                         }
                     }
                 }
@@ -131,23 +156,22 @@ fn align_global_scalar(q: &[u8], r: &[u8], p: &KswParams) -> (i32, Vec<(u8, u32)
                         let ft = scr.f_prev[di + 1];
                         if ht - p.q1 >= ft {
                             scr.f_cur[di] = ht - p.q1 - p.e1;
-                            scr.ch[id] |= 0;
                         } else {
                             scr.f_cur[di] = ft - p.e1;
-                            scr.ch[id] |= 1 << 4;
+                            chb |= 1 << 4;
                         }
                         let ft2 = scr.f2_prev[di + 1];
                         if ht - p.q2 >= ft2 {
                             scr.f2_cur[di] = ht - p.q2 - p.e2;
-                            scr.ch[id] |= 0;
                         } else {
                             scr.f2_cur[di] = ft2 - p.e2;
-                            scr.ch[id] |= 1 << 6;
+                            chb |= 1 << 6;
                         }
                     }
                 }
                 if i == 0 && j == 0 {
                     scr.h_cur[di] = 0;
+                    scr.ch[id] = 0;
                 } else {
                     // H: max of diag-H, E, F, Ẽ, F̃ (preference order on ties).
                     let mut best = NEG;
@@ -171,19 +195,51 @@ fn align_global_scalar(q: &[u8], r: &[u8], p: &KswParams) -> (i32, Vec<(u8, u32)
                         }
                     }
                     scr.h_cur[di] = best;
-                    scr.ch[id] = (scr.ch[id] & 0x78) | choice;
+                    scr.ch[id] = chb | choice;
                 }
             }
             d += 1;
+        }
+        if let Some((zdrop, e2d)) = local {
+            // Row best over band (h_cur still holds this row here).
+            let mut row_best = NEG;
+            let mut row_bj = 0i32;
+            let mut d = dlo;
+            while d <= dhi {
+                let j = i + d;
+                if j >= 0 && j <= n {
+                    let v = scr.h_cur[(d + bw) as usize];
+                    if v > row_best {
+                        row_best = v;
+                        row_bj = j;
+                    }
+                }
+                d += 1;
+            }
+            if row_best > best_score {
+                best_score = row_best;
+                best_i = i;
+                best_j = row_bj;
+            }
+            if i > 0 {
+                let l = ((best_i - best_j) - (i - row_bj)).abs();
+                if best_score - row_best > zdrop + l * e2d {
+                    break;
+                }
+            }
         }
         std::mem::swap(&mut scr.h_prev, &mut scr.h_cur);
         std::mem::swap(&mut scr.f_prev, &mut scr.f_cur);
         std::mem::swap(&mut scr.f2_prev, &mut scr.f2_cur);
     }
-    let score = scr.h_prev[(end_d + bw) as usize];
+    let (score, start_i, start_j) = if local.is_some() {
+        (best_score, best_i, best_j)
+    } else {
+        (scr.h_prev[(end_d + bw) as usize], m, n)
+    };
     // Traceback over stored choices.
     let mut rev: Vec<u8> = Vec::new();
-    let (mut i, mut j, mut state) = (m, n, 0u8);
+    let (mut i, mut j, mut state) = (start_i, start_j, 0u8);
     while i > 0 || j > 0 {
         let id = (i as usize) * w + ((j - i) + bw) as usize;
         match state {
@@ -239,7 +295,7 @@ fn align_global_scalar(q: &[u8], r: &[u8], p: &KswParams) -> (i32, Vec<(u8, u32)
         }
         ops.push((op, 1));
     }
-    (score, ops)
+    (score, ops, start_j as usize, start_i as usize)
 }
 
 /// Dispatcher: SSE Suzuki-Kasahara kernel on x86_64 (like minimap2's
@@ -1304,5 +1360,127 @@ mod tests {
         let (sf, opsf) = align_global(&q, &r, &pfull);
         assert_eq!(sf, 12);
         assert_eq!(score_ops(&q, &r, &opsf, &pfull), 12);
+    }
+
+    #[test]
+    fn extend_local_matches_semiglobal() {
+        // Brute semi-global: same recurrences, answer = max over all cells.
+        fn brute_semi(q: &[u8], r: &[u8], p: &KswParams) -> i32 {
+            let m = r.len() as i32;
+            let n = q.len() as i32;
+            let w = (n + 1) as usize;
+            let rows = (m + 1) as usize;
+            let mut h = vec![NEG; rows * w];
+            let mut e = vec![NEG; rows * w];
+            let mut f_ = vec![NEG; rows * w];
+            let mut e2 = vec![NEG; rows * w];
+            let mut f2 = vec![NEG; rows * w];
+            let at = |i: i32, j: i32| (i as usize) * w + j as usize;
+            let mut best = 0i32;
+            for i in 0..=m {
+                for j in 0..=n {
+                    let id = at(i, j);
+                    if j > 0 && h[at(i, j - 1)] > NEG / 2 {
+                        let hl = h[at(i, j - 1)];
+                        e[id] = (hl - p.q1).max(e[at(i, j - 1)]) - p.e1;
+                        e2[id] = (hl - p.q2).max(e2[at(i, j - 1)]) - p.e2;
+                    }
+                    if i > 0 && h[at(i - 1, j)] > NEG / 2 {
+                        let ht = h[at(i - 1, j)];
+                        f_[id] = (ht - p.q1).max(f_[at(i - 1, j)]) - p.e1;
+                        f2[id] = (ht - p.q2).max(f2[at(i - 1, j)]) - p.e2;
+                    }
+                    if i == 0 && j == 0 {
+                        h[id] = 0;
+                        continue;
+                    }
+                    let mut b = NEG;
+                    if i > 0 && j > 0 && h[at(i - 1, j - 1)] > NEG / 2 {
+                        b = h[at(i - 1, j - 1)]
+                            + subst(q[(j - 1) as usize], r[(i - 1) as usize], p);
+                    }
+                    b = b.max(e[id]).max(f_[id]).max(e2[id]).max(f2[id]);
+                    h[id] = b;
+                    if b > best {
+                        best = b;
+                    }
+                }
+            }
+            best
+        }
+        let param_sets = [
+            KswParams {
+                match_: 2,
+                mis: 4,
+                ambi: 1,
+                q1: 4,
+                e1: 2,
+                q2: 24,
+                e2: 1,
+                bw: 0,
+            },
+            KswParams {
+                match_: 1,
+                mis: 3,
+                ambi: 1,
+                q1: 5,
+                e1: 2,
+                q2: 9,
+                e2: 1,
+                bw: 0,
+            },
+        ];
+        let mut rng = Lcg(0x10ca1);
+        for case in 0..300 {
+            let m = (rng.next() % 16) as usize;
+            let n = (rng.next() % 16) as usize;
+            if m == 0 || n == 0 {
+                continue;
+            }
+            let r: Vec<u8> = (0..m).map(|_| 1 + (rng.next() % 5) as u8).collect();
+            let mut q: Vec<u8> = Vec::new();
+            if case % 2 == 0 {
+                for &b in &r {
+                    if rng.next() % 10 == 0 {
+                        continue;
+                    }
+                    q.push(if rng.next() % 8 == 0 {
+                        1 + (rng.next() % 5) as u8
+                    } else {
+                        b
+                    });
+                    if rng.next() % 12 == 0 {
+                        q.push(1 + (rng.next() % 5) as u8);
+                    }
+                }
+            } else {
+                q = (0..n).map(|_| 1 + (rng.next() % 5) as u8).collect();
+            }
+            if q.is_empty() {
+                continue;
+            }
+            for p0 in &param_sets {
+                let p = KswParams {
+                    bw: ((m + n + 2) as i32),
+                    ..KswParams {
+                        match_: p0.match_,
+                        mis: p0.mis,
+                        ambi: p0.ambi,
+                        q1: p0.q1,
+                        e1: p0.e1,
+                        q2: p0.q2,
+                        e2: p0.e2,
+                        bw: 0,
+                    }
+                };
+                let (sc, ops, qc, rc) = align_extend_local(&q, &r, &p, 1_000_000_000);
+                assert_eq!(sc, brute_semi(&q, &r, &p), "semi case {case}");
+                assert_eq!(
+                    score_ops(&q[..qc], &r[..rc], &ops, &p),
+                    sc,
+                    "semi rescore case {case}"
+                );
+            }
+        }
     }
 }
