@@ -145,6 +145,22 @@ fn seg_bw(qlen: usize, rlen: usize) -> i32 {
     bw
 }
 
+fn ops_consume(ops: &[(u8, u32)]) -> (i64, i64) {
+    let (mut qc, mut rc) = (0i64, 0i64);
+    for &(op, l) in ops {
+        match op {
+            7 | 8 => {
+                qc += l as i64;
+                rc += l as i64;
+            }
+            1 => qc += l as i64,
+            2 => rc += l as i64,
+            _ => {}
+        }
+    }
+    (qc, rc)
+}
+
 fn push_op(ops: &mut Vec<(u8, u32)>, op: u8, len: u32) {
     if len == 0 {
         return;
@@ -789,15 +805,23 @@ pub fn align(
                         add_t(&T_KERNEL, t0);
                         N_SEG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    score += sc2;
-                    // Flip back to forward orientation: reverse order only
-                    // (consuming reversed-query = consuming query, etc.).
-                    for &(op, l) in ops_rev.iter().rev() {
-                        push_op(&mut ops, op, l);
+                    let (cqc, crc) = ops_consume(&ops_rev);
+                    if cqc as usize == qc && crc as usize == rc {
+                        score += sc2;
+                        // Flip back to forward orientation: reverse order only
+                        // (consuming reversed-query = consuming query, etc.).
+                        for &(op, l) in ops_rev.iter().rev() {
+                            push_op(&mut ops, op, l);
+                        }
+                        rseq.extend_from_slice(&rseg_full[rseg_full.len() - rc..]);
+                        ref_start_on_seq = a0.spos - rc as i64;
+                        qoff0 = a0.qstart - qc as i32;
+                    } else {
+                        // Kernel ops do not match its claimed consumption:
+                        // soft-clip the left part instead of emitting an
+                        // inconsistent hit.
+                        qoff0 = a0.qstart;
                     }
-                    rseq.extend_from_slice(&rseg_full[rseg_full.len() - rc..]);
-                    ref_start_on_seq = a0.spos - rc as i64;
-                    qoff0 = a0.qstart - qc as i32;
                 } else {
                     qoff0 = a0.qstart; // soft-clip the left part
                 }
@@ -817,12 +841,19 @@ pub fn align(
                         add_t(&T_KERNEL, t0);
                         N_SEG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    score += sc;
-                    for &(op, l) in &sops {
-                        push_op(&mut ops, op, l);
+                    let (cqc, crc) = ops_consume(&sops);
+                    if cqc as usize == qseg.len() && crc as usize == rseg.len() {
+                        score += sc;
+                        for &(op, l) in &sops {
+                            push_op(&mut ops, op, l);
+                        }
+                        rseq.extend_from_slice(&rseg);
+                        ref_start_on_seq = a0.spos - rseg.len() as i64;
+                    } else {
+                        // Segment kernel failed to consume the segment
+                        // (e.g. unreachable band): soft-clip the left part.
+                        qoff0 = a0.qstart;
                     }
-                    rseq.extend_from_slice(&rseg);
-                    ref_start_on_seq = a0.spos - rseg.len() as i64;
                 } else {
                     qoff0 = a0.qstart; // soft-clip the left part
                 }
@@ -849,13 +880,21 @@ pub fn align(
                         add_t(&T_KERNEL, t0);
                         N_SEG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    score += sc;
-                    for &(op, l) in &sops {
-                        push_op(&mut ops, op, l);
+                    let (cqc, crc) = ops_consume(&sops);
+                    if cqc as usize == qgap.len() && crc as usize == rseg.len() {
+                        score += sc;
+                        for &(op, l) in &sops {
+                            push_op(&mut ops, op, l);
+                        }
+                        rseq.extend_from_slice(&rseg);
                     }
-                    rseq.extend_from_slice(&rseg);
-                    ref_cur = a.spos;
-                    q_cur = a.qstart;
+                    // Cursors only move forward: an anchor may overlap the
+                    // previous one on one axis while advancing on the other
+                    // (indel drift between anchors), so assignment here
+                    // would rewind the lagging cursor and double-count the
+                    // overlapped query/ref bases in the ops.
+                    ref_cur = ref_cur.max(a.spos);
+                    q_cur = q_cur.max(a.qstart);
                 }
             }
             // Anchor exact-match span (trimmed against cursors on overlap).
@@ -896,12 +935,15 @@ pub fn align(
                     add_t(&T_KERNEL, t0);
                     N_SEG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                score += sc2;
-                for &(op, l) in &sops {
-                    push_op(&mut ops, op, l);
+                let (cqc, crc) = ops_consume(&sops);
+                if cqc as usize == qc && crc as usize == rc {
+                    score += sc2;
+                    for &(op, l) in &sops {
+                        push_op(&mut ops, op, l);
+                    }
+                    rseq.extend_from_slice(&rseg[..rc]);
+                    q_cur += qc as i32;
                 }
-                rseq.extend_from_slice(&rseg[..rc]);
-                q_cur += qc as i32;
             }
         } else if q_cur < len && (len - q_cur) >= SEED_K as i32 {
             let p_end = (len - SEED_K as i32) as usize;
@@ -920,13 +962,16 @@ pub fn align(
                                 if prof {
                                     add_t(&T_KERNEL, t0);
                                 }
-                                score += sc;
-                                for &(op, l) in &sops {
-                                    push_op(&mut ops, op, l);
+                                let (cqc, crc) = ops_consume(&sops);
+                                if cqc as usize == qseg.len() && crc as usize == rseg.len() {
+                                    score += sc;
+                                    for &(op, l) in &sops {
+                                        push_op(&mut ops, op, l);
+                                    }
+                                    rseq.extend_from_slice(&rseg);
+                                    q_cur = len;
+                                    break;
                                 }
-                                rseq.extend_from_slice(&rseg);
-                                q_cur = len;
-                                break;
                             }
                         }
                     }
@@ -949,6 +994,27 @@ pub fn align(
         hit.hi = chain[chain.len() - 1].hi;
         hit.cigar = ops.iter().map(|&(op, l)| (l << 4) | op as u32).collect();
         hit.n_cigar = hit.cigar.len() as i32;
+        // Assembly invariant: ops must consume exactly the hit query span
+        // and exactly rseq, starting at qoff0 within the query. A segment
+        // kernel that failed to consume its segment (or any residual
+        // accounting bug) breaks it; drop this hit rather than panicking
+        // in build_cs and losing the whole run.
+        let (qc_ops, rc_ops) = ops_consume(&ops);
+        if qoff0 < 0
+            || qc_ops != hit.qlen as i64
+            || rc_ops != rseq.len() as i64
+            || qoff0 as i64 + qc_ops > seq.len() as i64
+        {
+            if std::env::var_os("SW2_DEBUG_ASSERT").is_some() {
+                eprintln!(
+                    "INCONSISTENT ops_q={qc_ops} hit_qlen={} ops_r={rc_ops} rseq={} qoff0={qoff0} seqlen={}",
+                    hit.qlen,
+                    rseq.len(),
+                    seq.len()
+                );
+            }
+            return None;
+        }
         hit.rseq = Some(rseq);
         hit.cs = build_cs(&hit, seq);
         hit.cs_len = hit.cs.len() as i32;

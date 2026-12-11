@@ -531,3 +531,26 @@ unset derives w=4 (k<=12) else 10. SMEM/k11/probe seeding unchanged
 Consequences: `sw2 -w40` sketches ~3.7x fewer candidates on H100-long
 (363k->97k) with anchors/loci preserved (5566 anchors, 100/100 mapped,
 seed+locate 1.38->1.25s CPU); vp4-like still found via fallbacks.
+
+## ADR-037: Fix cursor-rewind double-count in minidp hit assembly (sw2 panic)
+Status: accepted (2026-12-11)
+Context: `sw2` on a huge database panicked in build_cs (`index out of
+bounds: the len is 252 but the index is 253`). Root cause: the chaining
+DP admits anchors that overlap on one axis while advancing on the other
+(indel drift between anchors). The gap-segment cursor update assigned
+`q_cur = a.qstart` / `ref_cur = a.spos` unconditionally, rewinding the
+lagging cursor; the following anchor span then double-counted the
+overlapped bases in the ops, so ops consumed more query bases than the
+hit span (and eventually more than the query). Reproduced as an
+invariant violation (`ops_q=330` vs `qlen=329`) on indel-rich synthetic
+reads; symmetric overlaps (no drift) were unaffected.
+Decision: cursors advance with max() only; every segment kernel result
+is checked to consume exactly its query/ref segment before its ops,
+score, and rseq contribution are accepted (left-segment failure
+soft-clips, gap failure drops via the final guard, right-probe failure
+is ignored); a permanent assembly invariant (ops_q == qlen,
+ops_r == rseq.len(), qoff0+ops_q <= query len) drops an inconsistent
+hit instead of panicking the whole run. Legacy `sw` untouched.
+Consequences: demo/vp4/repetitive/H100/short-query outputs unchanged;
+indel-rich fuzz (2400 queries) shows zero invariant violations after
+the fix (one before); cargo test 15/15, battery3 ALL OK, clippy clean.
