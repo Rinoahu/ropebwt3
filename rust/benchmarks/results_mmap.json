@@ -1,0 +1,164 @@
+{
+ "S": {
+  "mem_identical": true,
+  "memM": {
+   "orig": {
+    "median_s": 0.03,
+    "median_rss_mb": 5.3828125,
+    "median_load_s": 0.0,
+    "runs_s": [
+     0.03,
+     0.03,
+     0.03,
+     0.03,
+     0.03
+    ]
+   },
+   "rust": {
+    "median_s": 0.06,
+    "median_rss_mb": 5.8984375,
+    "median_load_s": 0.0,
+    "runs_s": [
+     0.06,
+     0.06,
+     0.06,
+     0.06,
+     0.06
+    ]
+   }
+  },
+  "mem": {},
+  "sw_identical": true,
+  "swM": {
+   "orig": {
+    "median_s": 0.57,
+    "median_rss_mb": 62.48046875,
+    "median_load_s": 0.0,
+    "runs_s": [
+     0.61,
+     0.57,
+     0.53
+    ]
+   },
+   "rust": {
+    "median_s": 0.61,
+    "median_rss_mb": 34.75390625,
+    "median_load_s": 0.0,
+    "runs_s": [
+     0.62,
+     0.61,
+     0.61
+    ]
+   }
+  },
+  "sw": {}
+ },
+ "M": {
+  "mem_identical": true,
+  "memM": {
+   "orig": {
+    "median_s": 0.03,
+    "median_rss_mb": 9.8125,
+    "median_load_s": 0.0,
+    "runs_s": [
+     0.03,
+     0.03,
+     0.04,
+     0.03,
+     0.03
+    ]
+   },
+   "rust": {
+    "median_s": 0.06,
+    "median_rss_mb": 10.7578125,
+    "median_load_s": 0.001,
+    "runs_s": [
+     0.06,
+     0.06,
+     0.06,
+     0.06,
+     0.06
+    ]
+   }
+  },
+  "mem": {},
+  "sw_identical": true,
+  "swM": {
+   "orig": {
+    "median_s": 0.54,
+    "median_rss_mb": 67.140625,
+    "median_load_s": 0.0,
+    "runs_s": [
+     0.54,
+     0.57,
+     0.54
+    ]
+   },
+   "rust": {
+    "median_s": 0.63,
+    "median_rss_mb": 39.7890625,
+    "median_load_s": 0.001,
+    "runs_s": [
+     0.74,
+     0.63,
+     0.62
+    ]
+   }
+  },
+  "sw": {}
+ },
+ "L": {
+  "mem_identical": true,
+  "memM": {
+   "orig": {
+    "median_s": 0.04,
+    "median_rss_mb": 25.47265625,
+    "median_load_s": 0.0,
+    "runs_s": [
+     0.04,
+     0.04,
+     0.04,
+     0.04,
+     0.04
+    ]
+   },
+   "rust": {
+    "median_s": 0.07,
+    "median_rss_mb": 27.82421875,
+    "median_load_s": 0.002,
+    "runs_s": [
+     0.07,
+     0.07,
+     0.07,
+     0.07,
+     0.07
+    ]
+   }
+  },
+  "mem": {},
+  "sw_identical": true,
+  "swM": {
+   "orig": {
+    "median_s": 0.55,
+    "median_rss_mb": 83.65234375,
+    "median_load_s": 0.0,
+    "runs_s": [
+     0.55,
+     0.56,
+     0.55
+    ]
+   },
+   "rust": {
+    "median_s": 0.65,
+    "median_rss_mb": 57.6015625,
+    "median_load_s": 0.002,
+    "runs_s": [
+     0.65,
+     0.65,
+     0.76
+    ]
+   }
+  },
+  "sw": {}
+ }
+}

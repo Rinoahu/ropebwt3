@@ -1,0 +1,126 @@
+[[attest]]
+adr = "ADR-011"
+date = "2026-12-10"
+family = "export"
+reason = "Enumerated from C source by the porter: 14 commands (sw mem hapdiv suffix build merge plain2fmd ssa get stat kount fa2line fa2kmer version) and all ketopt flags in main.c/build.c/search.c/ssa.c; no HTTP routes (CLI only); no environment variables read; error paths enumerated from main_*/io.c and replicated incl. crash sites"
+state = "partial"
+obligations = 148
+unlisted = 15
+fingerprint = "eb1f20396aa0aaba"
+
+[[attest]]
+adr = "ADR-011"
+date = "2026-12-10"
+family = "command"
+reason = "Enumerated from C source by the porter: 14 commands (sw mem hapdiv suffix build merge plain2fmd ssa get stat kount fa2line fa2kmer version) and all ketopt flags in main.c/build.c/search.c/ssa.c; no HTTP routes (CLI only); no environment variables read; error paths enumerated from main_*/io.c and replicated incl. crash sites"
+state = "unknown"
+obligations = 0
+unlisted = 15
+fingerprint = "30294a865bbeb8ba"
+
+[[attest]]
+adr = "ADR-011"
+date = "2026-12-10"
+family = "flag"
+reason = "Enumerated from C source by the porter: 14 commands (sw mem hapdiv suffix build merge plain2fmd ssa get stat kount fa2line fa2kmer version) and all ketopt flags in main.c/build.c/search.c/ssa.c; no HTTP routes (CLI only); no environment variables read; error paths enumerated from main_*/io.c and replicated incl. crash sites"
+state = "unknown"
+obligations = 0
+unlisted = 15
+fingerprint = "30294a865bbeb8ba"
+
+[[attest]]
+adr = "ADR-011"
+date = "2026-12-10"
+family = "route"
+reason = "Enumerated from C source by the porter: 14 commands (sw mem hapdiv suffix build merge plain2fmd ssa get stat kount fa2line fa2kmer version) and all ketopt flags in main.c/build.c/search.c/ssa.c; no HTTP routes (CLI only); no environment variables read; error paths enumerated from main_*/io.c and replicated incl. crash sites"
+state = "unknown"
+obligations = 0
+unlisted = 15
+fingerprint = "30294a865bbeb8ba"
+
+[[attest]]
+adr = "ADR-011"
+date = "2026-12-10"
+family = "env"
+reason = "Enumerated from C source by the porter: 14 commands (sw mem hapdiv suffix build merge plain2fmd ssa get stat kount fa2line fa2kmer version) and all ketopt flags in main.c/build.c/search.c/ssa.c; no HTTP routes (CLI only); no environment variables read; error paths enumerated from main_*/io.c and replicated incl. crash sites"
+state = "unknown"
+obligations = 0
+unlisted = 15
+fingerprint = "30294a865bbeb8ba"
+
+[[attest]]
+adr = "ADR-011"
+date = "2026-12-10"
+family = "error-path"
+reason = "Enumerated from C source by the porter: 14 commands (sw mem hapdiv suffix build merge plain2fmd ssa get stat kount fa2line fa2kmer version) and all ketopt flags in main.c/build.c/search.c/ssa.c; no HTTP routes (CLI only); no environment variables read; error paths enumerated from main_*/io.c and replicated incl. crash sites"
+state = "unknown"
+obligations = 0
+unlisted = 15
+fingerprint = "30294a865bbeb8ba"
+
+[[attest]]
+adr = "ADR-013"
+date = "2026-12-10"
+family = "export"
+reason = "Enumerated from C source by the porter: 14 commands (sw mem hapdiv suffix build merge plain2fmd ssa get stat kount fa2line fa2kmer version) and all ketopt flags in main.c/build.c/search.c/ssa.c; no HTTP routes (CLI only); no environment variables read; error paths enumerated from main_*/io.c and replicated incl. crash sites"
+state = "partial"
+obligations = 148
+unlisted = 15
+fingerprint = "1c2f7369ef04fdae"
+
+[[attest]]
+adr = "ADR-013"
+date = "2026-12-10"
+family = "command"
+reason = "Enumerated from C source by the porter: 14 commands (sw mem hapdiv suffix build merge plain2fmd ssa get stat kount fa2line fa2kmer version) and all ketopt flags in main.c/build.c/search.c/ssa.c; no HTTP routes (CLI only); no environment variables read; error paths enumerated from main_*/io.c and replicated incl. crash sites"
+state = "unknown"
+obligations = 0
+unlisted = 15
+fingerprint = "61399db6e0230bae"
+
+[[attest]]
+adr = "ADR-013"
+date = "2026-12-10"
+family = "flag"
+reason = "Enumerated from C source by the porter: 14 commands (sw mem hapdiv suffix build merge plain2fmd ssa get stat kount fa2line fa2kmer version) and all ketopt flags in main.c/build.c/search.c/ssa.c; no HTTP routes (CLI only); no environment variables read; error paths enumerated from main_*/io.c and replicated incl. crash sites"
+state = "unknown"
+obligations = 0
+unlisted = 15
+fingerprint = "61399db6e0230bae"
+
+[[attest]]
+adr = "ADR-013"
+date = "2026-12-10"
+family = "route"
+reason = "Enumerated from C source by the porter: 14 commands (sw mem hapdiv suffix build merge plain2fmd ssa get stat kount fa2line fa2kmer version) and all ketopt flags in main.c/build.c/search.c/ssa.c; no HTTP routes (CLI only); no environment variables read; error paths enumerated from main_*/io.c and replicated incl. crash sites"
+state = "unknown"
+obligations = 0
+unlisted = 15
+fingerprint = "61399db6e0230bae"
+
+[[attest]]
+adr = "ADR-013"
+date = "2026-12-10"
+family = "env"
+reason = "Enumerated from C source by the porter: 14 commands (sw mem hapdiv suffix build merge plain2fmd ssa get stat kount fa2line fa2kmer version) and all ketopt flags in main.c/build.c/search.c/ssa.c; no HTTP routes (CLI only); no environment variables read; error paths enumerated from main_*/io.c and replicated incl. crash sites"
+state = "unknown"
+obligations = 0
+unlisted = 15
+fingerprint = "61399db6e0230bae"
+
+[[attest]]
+adr = "ADR-013"
+date = "2026-12-10"
+family = "error-path"
+reason = "Enumerated from C source by the porter: 14 commands (sw mem hapdiv suffix build merge plain2fmd ssa get stat kount fa2line fa2kmer version) and all ketopt flags in main.c/build.c/search.c/ssa.c; no HTTP routes (CLI only); no environment variables read; error paths enumerated from main_*/io.c and replicated incl. crash sites"
+state = "unknown"
+obligations = 0
+unlisted = 15
+fingerprint = "61399db6e0230bae"
+
+[[waive]]
+adr = "ADR-012"
+date = "2026-12-10"
+reason = "Covered end-to-end by CLI differential replay in rust/app-cases (550+ cases byte-comparing stdout, output files and exit codes against the C original, incl. randomized fuzzing); libsais exports provided by the libsais-rs crate, verified against C libsais on 500 randomized cases; direct rewrite per ADR-003 so no per-unit bridge recordings exist"
+pattern = "export:*"
+items = ["export:bre.c#bre_close", "export:bre.c#bre_error", "export:bre.c#bre_get_hdr", "export:bre.c#bre_hdr_init", "export:bre.c#bre_n_rec", "export:bre.c#bre_n_run", "export:bre.c#bre_n_sym", "export:bre.c#bre_open_no_magic", "export:bre.c#bre_open_read", "export:bre.c#bre_open_write", "export:bre.c#bre_read", "export:bre.c#bre_write", "export:build.c#main_build", "export:build.c#rb3_bopt_init", "export:bwa-sw.c#rb3_hapdiv", "export:bwa-sw.c#rb3_sw", "export:bwa-sw.c#rb3_swopt_init", "export:bwa-sw.c#rb3_swrst_free", "export:dawg.c#rb3_bwtl_destroy", "export:dawg.c#rb3_bwtl_gen", "export:dawg.c#rb3_bwtl_init", "export:dawg.c#rb3_bwtl_rank1a", "export:dawg.c#rb3_bwtl_rank2a", "export:dawg.c#rb3_dawg_destroy", "export:dawg.c#rb3_dawg_gen", "export:dawg.c#rb3_dawg_gen_linear", "export:fm-index.c#rb3_enc_fmd2fmr", "export:fm-index.c#rb3_enc_fmr2fmd", "export:fm-index.c#rb3_enc_plain2fmr", "export:fm-index.c#rb3_enc_plain2rld", "export:fm-index.c#rb3_fmd_extend", "export:fm-index.c#rb3_fmd_extend_cached", "export:fm-index.c#rb3_fmd_smem", "export:fm-index.c#rb3_fmd_smem1", "export:fm-index.c#rb3_fmd_smem1_TG", "export:fm-index.c#rb3_fmd_smem_TG", "export:fm-index.c#rb3_fmd_smem_present", "export:fm-index.c#rb3_fmi_get_acc", "export:fm-index.c#rb3_fmi_get_r", "export:fm-index.c#rb3_fmi_load_all", "export:fm-index.c#rb3_fmi_merge", "export:fm-index.c#rb3_fmi_merge_plain", "export:fm-index.c#rb3_fmi_rank2a_cached", "export:fm-index.c#rb3_fmi_retrieve", "export:fm-index.c#rb3_mg_rank", "export:fm-index.c#rb3_mg_rank1", "export:fm-index.c#rb3_mg_rank1_plain", "export:fm-index.c#rb3_mg_rank_plain", "export:fm-index.c#rb3_r2cache_destroy", "export:fm-index.c#rb3_r2cache_init", "export:io.c#rb3_char2nt6", "export:io.c#rb3_revcomp6", "export:io.c#rb3_reverse_all", "export:io.c#rb3_seq_close", "export:io.c#rb3_seq_open", "export:io.c#rb3_seq_read", "export:io.c#rb3_seq_read1", "export:io.c#rb3_sid_destroy", "export:io.c#rb3_sid_read", "export:io.c#rb3_sprintf_lite", "export:io.c#rb3_str_append", "export:kalloc.c#kcalloc", "export:kalloc.c#kfree", "export:kalloc.c#km_destroy", "export:kalloc.c#km_init", "export:kalloc.c#km_init2", "export:kalloc.c#km_stat", "export:kalloc.c#km_stat_print", "export:kalloc.c#kmalloc", "export:kalloc.c#krealloc", "export:kalloc.c#krelocate", "export:kthread.c#kt_for", "export:kthread.c#kt_pipeline", "export:libsais.c#libsais", "export:libsais.c#libsais_gsa", "export:libsais.c#libsais_int", "export:libsais64.c#libsais64", "export:libsais64.c#libsais64_gsa", "export:libsais64.c#libsais64_long", "export:main.c#main_fa2kmer", "export:main.c#main_fa2line", "export:main.c#main_get", "export:main.c#main_kount", "export:main.c#main_merge", "export:main.c#main_plain2fmd", "export:main.c#main_stat", "export:main.c#main_suffix", "export:misc.c#rb3_init", "export:misc.c#rb3_parse_num", "export:misc.c#rb3_percent_cpu", "export:misc.c#rb3_realtime", "export:misc.c#rb3_strdup", "export:mrope.c#mr_destroy", "export:mrope.c#mr_dump", "export:mrope.c#mr_init", "export:mrope.c#mr_insert1", "export:mrope.c#mr_insert_multi", "export:mrope.c#mr_itr_first", "export:mrope.c#mr_itr_next_block", "export:mrope.c#mr_print_bwt", "export:mrope.c#mr_print_tree", "export:mrope.c#mr_rank2a", "export:mrope.c#mr_restore", "export:mrope.c#mr_restore_file", "export:mrope.c#mr_thr_min", "export:rld0.c#rld_destroy", "export:rld0.c#rld_dump", "export:rld0.c#rld_enc", "export:rld0.c#rld_enc_finish", "export:rld0.c#rld_extend", "export:rld0.c#rld_init", "export:rld0.c#rld_itr_init", "export:rld0.c#rld_rank11", "export:rld0.c#rld_rank1a", "export:rld0.c#rld_rank21", "export:rld0.c#rld_rank2a", "export:rld0.c#rld_rank_index", "export:rld0.c#rld_restore", "export:rld0.c#rld_restore_mmap", "export:rle.c#rle_count", "export:rle.c#rle_insert", "export:rle.c#rle_insert_cached", "export:rle.c#rle_print", "export:rle.c#rle_rank2a", "export:rle.c#rle_split", "export:rope.c#rope_destroy", "export:rope.c#rope_dump", "export:rope.c#rope_dump_node", "export:rope.c#rope_init", "export:rope.c#rope_insert_run", "export:rope.c#rope_itr_first", "export:rope.c#rope_itr_next_block", "export:rope.c#rope_print_node", "export:rope.c#rope_rank2a", "export:rope.c#rope_restore", "export:rope.c#rope_restore_node", "export:sais-ss.c#rb3_build_sais", "export:sais-ss.c#rb3_build_sais32", "export:sais-ss.c#rb3_build_sais64", "export:search.c#main_search", "export:search.c#rb3_mopt_init", "export:ssa.c#main_ssa", "export:ssa.c#rb3_ssa", "export:ssa.c#rb3_ssa_destroy", "export:ssa.c#rb3_ssa_dump", "export:ssa.c#rb3_ssa_gen", "export:ssa.c#rb3_ssa_multi", "export:ssa.c#rb3_ssa_restore"]

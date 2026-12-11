@@ -1,0 +1,345 @@
+{
+ "S(1.8Mb)": {
+  "fasta_bytes": 1800030,
+  "build_fmd_orig_check": [
+   0.16,
+   20.83203125
+  ],
+  "hash_orig": "fde2de500e0dfc94a366dbf33296c87421570be6713e0d6dab907525d60462a3",
+  "build_fmd_rust_check": [
+   0.23,
+   29.921875
+  ],
+  "hash_rust": "fde2de500e0dfc94a366dbf33296c87421570be6713e0d6dab907525d60462a3",
+  "build_identical": true,
+  "ssa_hash_orig": "967dabc6a2a13fda4d12a2ec4939d16f1a6d244d986acfe0a9f2f19a154d5089",
+  "ssa_hash_rust": "967dabc6a2a13fda4d12a2ec4939d16f1a6d244d986acfe0a9f2f19a154d5089",
+  "ssa_identical": true,
+  "build_fmd": {
+   "orig": {
+    "median_s": 0.22,
+    "min_s": 0.2,
+    "median_rss_mb": 20.72265625,
+    "runs_s": [
+     0.22,
+     0.33,
+     0.21,
+     0.22,
+     0.2
+    ]
+   },
+   "rust": {
+    "median_s": 0.23,
+    "min_s": 0.22,
+    "median_rss_mb": 29.9140625,
+    "runs_s": [
+     0.23,
+     0.24,
+     0.23,
+     0.23,
+     0.22
+    ]
+   },
+   "identical": true
+  },
+  "mem_identical": true,
+  "sw_identical": true,
+  "swp_identical": true,
+  "mem": {
+   "orig": {
+    "median_s": 0.03,
+    "min_s": 0.03,
+    "median_rss_mb": 5.37109375,
+    "runs_s": [
+     0.03,
+     0.03,
+     0.03,
+     0.03,
+     0.03
+    ]
+   },
+   "rust": {
+    "median_s": 0.08,
+    "min_s": 0.08,
+    "median_rss_mb": 22.0,
+    "runs_s": [
+     0.08,
+     0.08,
+     0.08,
+     0.08,
+     0.08
+    ]
+   }
+  },
+  "sw": {
+   "orig": {
+    "median_s": 0.53,
+    "min_s": 0.52,
+    "median_rss_mb": 62.54296875,
+    "runs_s": [
+     0.52,
+     0.53,
+     0.54
+    ]
+   },
+   "rust": {
+    "median_s": 0.63,
+    "min_s": 0.62,
+    "median_rss_mb": 34.30078125,
+    "runs_s": [
+     0.63,
+     0.82,
+     0.62
+    ]
+   }
+  },
+  "ssa": {
+   "orig": {
+    "median_s": 0.3,
+    "min_s": 0.29,
+    "median_rss_mb": 5.25390625,
+    "runs_s": [
+     0.29,
+     0.3,
+     0.3
+    ]
+   },
+   "rust": {
+    "median_s": 0.07,
+    "min_s": 0.06,
+    "median_rss_mb": 20.0703125,
+    "runs_s": [
+     0.07,
+     0.07,
+     0.06
+    ]
+   }
+  }
+ },
+ "M(5.4Mb)": {
+  "fasta_bytes": 5400030,
+  "build_fmd_orig_check": [
+   0.6,
+   55.5625
+  ],
+  "hash_orig": "bd588263d8423a6cff42d919782140ae033b6ccc65624ad1a967eaec9392ab94",
+  "build_fmd_rust_check": [
+   0.86,
+   78.4296875
+  ],
+  "hash_rust": "bd588263d8423a6cff42d919782140ae033b6ccc65624ad1a967eaec9392ab94",
+  "build_identical": true,
+  "ssa_hash_orig": "1d04d801d0c1b06a0fe8da754e0ad243448cf5c95fd5415e41ca63185fc3ecc4",
+  "ssa_hash_rust": "1d04d801d0c1b06a0fe8da754e0ad243448cf5c95fd5415e41ca63185fc3ecc4",
+  "ssa_identical": true,
+  "build_fmd": {
+   "orig": {
+    "median_s": 0.55,
+    "min_s": 0.54,
+    "median_rss_mb": 55.59375,
+    "runs_s": [
+     0.54,
+     0.58,
+     0.55
+    ]
+   },
+   "rust": {
+    "median_s": 0.87,
+    "min_s": 0.84,
+    "median_rss_mb": 78.421875,
+    "runs_s": [
+     0.87,
+     0.84,
+     0.88
+    ]
+   },
+   "identical": true
+  },
+  "mem_identical": true,
+  "sw_identical": true,
+  "swp_identical": true,
+  "mem": {
+   "orig": {
+    "median_s": 0.04,
+    "min_s": 0.04,
+    "median_rss_mb": 9.87890625,
+    "runs_s": [
+     0.04,
+     0.04,
+     0.04,
+     0.04,
+     0.04
+    ]
+   },
+   "rust": {
+    "median_s": 0.09,
+    "min_s": 0.09,
+    "median_rss_mb": 26.51171875,
+    "runs_s": [
+     0.09,
+     0.09,
+     0.09,
+     0.09,
+     0.1
+    ]
+   }
+  },
+  "sw": {
+   "orig": {
+    "median_s": 0.54,
+    "min_s": 0.54,
+    "median_rss_mb": 67.23828125,
+    "runs_s": [
+     0.55,
+     0.54,
+     0.54
+    ]
+   },
+   "rust": {
+    "median_s": 0.65,
+    "min_s": 0.64,
+    "median_rss_mb": 39.2734375,
+    "runs_s": [
+     0.65,
+     0.77,
+     0.64
+    ]
+   }
+  },
+  "ssa": {
+   "orig": {
+    "median_s": 1.14,
+    "min_s": 1.12,
+    "median_rss_mb": 10.046875,
+    "runs_s": [
+     1.12,
+     1.32,
+     1.14
+    ]
+   },
+   "rust": {
+    "median_s": 0.26,
+    "min_s": 0.26,
+    "median_rss_mb": 53.140625,
+    "runs_s": [
+     0.27,
+     0.26,
+     0.26
+    ]
+   }
+  }
+ },
+ "L(18Mb)": {
+  "fasta_bytes": 18000062,
+  "build_fmd_orig_check": [
+   2.94,
+   176.140625
+  ],
+  "hash_orig": "8af7ac810a058ec0e68b1e97c1edb988269bf5359946b5bdf29d3b5b9223d60c",
+  "build_fmd_rust_check": [
+   4.28,
+   251.3984375
+  ],
+  "hash_rust": "8af7ac810a058ec0e68b1e97c1edb988269bf5359946b5bdf29d3b5b9223d60c",
+  "build_identical": true,
+  "ssa_hash_orig": "78bae76a4972262e2863cd820263c38cd19df2b0aa528de11af9560321f646e9",
+  "ssa_hash_rust": "78bae76a4972262e2863cd820263c38cd19df2b0aa528de11af9560321f646e9",
+  "ssa_identical": true,
+  "build_fmd": {
+   "orig": {
+    "median_s": 2.83,
+    "min_s": 2.82,
+    "median_rss_mb": 176.25390625,
+    "runs_s": [
+     2.82,
+     2.93,
+     2.83
+    ]
+   },
+   "rust": {
+    "median_s": 4.38,
+    "min_s": 4.32,
+    "median_rss_mb": 251.47265625,
+    "runs_s": [
+     4.38,
+     4.32,
+     4.39
+    ]
+   },
+   "identical": true
+  },
+  "mem_identical": true,
+  "sw_identical": true,
+  "swp_identical": true,
+  "mem": {
+   "orig": {
+    "median_s": 0.05,
+    "min_s": 0.05,
+    "median_rss_mb": 25.62109375,
+    "runs_s": [
+     0.05,
+     0.05,
+     0.05,
+     0.05,
+     0.05
+    ]
+   },
+   "rust": {
+    "median_s": 0.11,
+    "min_s": 0.11,
+    "median_rss_mb": 42.26953125,
+    "runs_s": [
+     0.11,
+     0.11,
+     0.11,
+     0.11,
+     0.13
+    ]
+   }
+  },
+  "sw": {
+   "orig": {
+    "median_s": 0.56,
+    "min_s": 0.56,
+    "median_rss_mb": 83.6015625,
+    "runs_s": [
+     0.56,
+     0.56,
+     0.66
+    ]
+   },
+   "rust": {
+    "median_s": 0.73,
+    "min_s": 0.66,
+    "median_rss_mb": 55.71484375,
+    "runs_s": [
+     0.74,
+     0.73,
+     0.66
+    ]
+   }
+  },
+  "ssa": {
+   "orig": {
+    "median_s": 3.99,
+    "min_s": 3.94,
+    "median_rss_mb": 26.7109375,
+    "runs_s": [
+     4.15,
+     3.99,
+     3.94
+    ]
+   },
+   "rust": {
+    "median_s": 1.0,
+    "min_s": 0.85,
+    "median_rss_mb": 167.5546875,
+    "runs_s": [
+     1.0,
+     1.14,
+     0.85
+    ]
+   }
+  }
+ }
+}

@@ -1,0 +1,220 @@
+============================================================================================================
+ropebwt3 (Rinoahu fork dfbee23): C original vs optimized pure-Rust port — benchmark report
+============================================================================================================
+Binaries : C      = ropebwt3/ropebwt3 (upstream C, rebuilt)
+           Rust   = rust/app/target/release/ropebwt3 (pure Rust; memmap2 only for -M, ADR-014)
+Version  : both report 3.10-r285-dirty
+Machine  : 8 cores, ~31 GiB RAM (MemAvailable ~26 GiB at run time), Linux
+Method   : /usr/bin/time -v wall clock, median of reps (build S=5 M/L=3; mem=5; sw/ssa=3; -M same)
+           search commands run on C-built index (-t4, 200 x 1kb mutated queries)
+Datasets : S=6x300kb random DNA (1.8Mb), M=18x300kb (5.4Mb), L=12x1.5Mb (18Mb) random ACGT
+NOTE     : random (non-repetitive) DNA = worst case for SA/BWT; ratios <1.0 = Rust faster
+           /usr/bin/time -v Elapsed resolution is 10ms: mem ratios at 0.03-0.09s are coarse.
+           M build (SA, multi-thread) is the noisiest median; treat its ratio as +-20%.
+
+============================================================================================================
+1. CORRECTNESS — outputs byte-identical (sha256 / full compare)
+============================================================================================================
+dataset    build FMD  ssa file  mem    sw     sw -p7  mem -M  sw -M   
+----------------------------------------------------------------------
+S(1.8Mb)   True       True      True   True   True    True    True    
+M(5.4Mb)   True       True      True   True   True    True    True    
+L(18Mb)    True       True      True   True   True    True    True    
+ALL TRUE on S/M/L (fresh run).
+
+============================================================================================================
+2. TIMING — median wall seconds, with bar figure per command (bar scaled to group max)
+============================================================================================================
+
+-- build -do (FMD) --
+dataset      orig(s)  rust(s) rust/orig  verdict
+------------------------------------------------
+S(1.8Mb)       0.160    0.250     1.56x  C faster
+                orig             █                                  0.16s
+                rust             ██                                 0.25s
+M(5.4Mb)       0.720    0.930     1.29x  C faster
+                orig             ██████                             0.72s
+                rust             ███████                            0.93s
+L(18Mb)        2.700    4.330     1.60x  C faster
+                orig             █████████████████████              2.70s
+                rust             ██████████████████████████████████ 4.33s
+
+-- ssa -o --
+dataset      orig(s)  rust(s) rust/orig  verdict
+------------------------------------------------
+S(1.8Mb)       0.310    0.070     0.23x  RUST FASTER
+                orig             ███                                0.31s
+                rust             █                                  0.07s
+M(5.4Mb)       1.120    0.280     0.25x  RUST FASTER
+                orig             █████████                          1.12s
+                rust             ██                                 0.28s
+L(18Mb)        4.120    0.960     0.23x  RUST FASTER
+                orig             ██████████████████████████████████ 4.12s
+                rust             ████████                           0.96s
+
+-- mem -t4 --
+dataset      orig(s)  rust(s) rust/orig  verdict
+------------------------------------------------
+S(1.8Mb)       0.030    0.050     1.67x  C faster
+                orig             █████████████                      0.03s
+                rust             █████████████████████              0.05s
+M(5.4Mb)       0.040    0.060     1.50x  C faster
+                orig             █████████████████                  0.04s
+                rust             ██████████████████████████         0.06s
+L(18Mb)        0.050    0.080     1.60x  C faster
+                orig             █████████████████████              0.05s
+                rust             ██████████████████████████████████ 0.08s
+
+-- sw -t4 --
+dataset      orig(s)  rust(s) rust/orig  verdict
+------------------------------------------------
+S(1.8Mb)       0.550    0.620     1.13x  C faster
+                orig             █████████████████████████          0.55s
+                rust             ████████████████████████████       0.62s
+M(5.4Mb)       0.560    0.760     1.36x  C faster
+                orig             █████████████████████████          0.56s
+                rust             ██████████████████████████████████ 0.76s
+L(18Mb)        0.630    0.650     1.03x  C faster
+                orig             ████████████████████████████       0.63s
+                rust             █████████████████████████████      0.65s
+
+============================================================================================================
+3. SPEEDUP FIGURE — speedup = orig_time / rust_time  (>1.0 means Rust faster; bar per x1.0)
+============================================================================================================
+
+build  (each '#' ~= 0.25x speedup; '|' = 1.0x parity)
+  S(1.8Mb)    0.64x  ######
+  M(5.4Mb)    0.77x  ########
+  L(18Mb)     0.62x  ######
+
+ssa    (each '#' ~= 0.25x speedup; '|' = 1.0x parity)
+  S(1.8Mb)    4.43x  ############################################
+  M(5.4Mb)    4.00x  ########################################
+  L(18Mb)     4.29x  ###########################################
+
+mem    (each '#' ~= 0.25x speedup; '|' = 1.0x parity)
+  S(1.8Mb)    0.60x  ######
+  M(5.4Mb)    0.67x  #######
+  L(18Mb)     0.62x  ######
+
+sw     (each '#' ~= 0.25x speedup; '|' = 1.0x parity)
+  S(1.8Mb)    0.89x  #########
+  M(5.4Mb)    0.74x  #######
+  L(18Mb)     0.97x  ##########
+  legend-scale: 10 chars = 1.00x.  e.g. ssa 4.2x -> 42 chars.
+
+============================================================================================================
+4. RATIO FIGURE — rust/orig time  (<1.0 Rust wins, >1.0 C wins; '|' = parity 1.0)
+============================================================================================================
+
+build  (each '#' ~= 0.1x of ratio)
+  S(1.8Mb)    1.56x  ################
+  M(5.4Mb)    1.29x  #############
+  L(18Mb)     1.60x  ################
+
+ssa    (each '#' ~= 0.1x of ratio)
+  S(1.8Mb)    0.23x  ##
+  M(5.4Mb)    0.25x  ##
+  L(18Mb)     0.23x  ##
+
+mem    (each '#' ~= 0.1x of ratio)
+  S(1.8Mb)    1.67x  #################
+  M(5.4Mb)    1.50x  ###############
+  L(18Mb)     1.60x  ################
+
+sw     (each '#' ~= 0.1x of ratio)
+  S(1.8Mb)    1.13x  ###########
+  M(5.4Mb)    1.36x  ##############
+  L(18Mb)     1.03x  ##########
+
+============================================================================================================
+5. PEAK RSS — median MB (/usr/bin/time -v Maximum resident)
+============================================================================================================
+
+-- build --
+dataset      orig(MB)  rust(MB)  rust/orig
+------------------------------------------
+S(1.8Mb)         20.7      29.3      1.42x  ██                         orig
+                                            ███                        rust
+M(5.4Mb)         55.6      78.2      1.41x  ██████                     orig
+                                            ████████                   rust
+L(18Mb)         176.2     250.8      1.42x  ██████████████████         orig
+                                            ██████████████████████████ rust
+
+-- ssa --
+dataset      orig(MB)  rust(MB)  rust/orig
+------------------------------------------
+S(1.8Mb)          5.2      19.6      3.79x  █                          orig
+                                            ███                        rust
+M(5.4Mb)         10.0      52.9      5.30x  ██                         orig
+                                            ████████                   rust
+L(18Mb)          26.7     167.0      6.25x  ████                       orig
+                                            ██████████████████████████ rust
+
+-- mem --
+dataset      orig(MB)  rust(MB)  rust/orig
+------------------------------------------
+S(1.8Mb)          5.4       5.8      1.08x  █████                      orig
+                                            ██████                     rust
+M(5.4Mb)          9.9      10.3      1.04x  ██████████                 orig
+                                            ██████████                 rust
+L(18Mb)          25.6      26.1      1.02x  ██████████████████████████ orig
+                                            ██████████████████████████ rust
+
+-- sw --
+dataset      orig(MB)  rust(MB)  rust/orig
+------------------------------------------
+S(1.8Mb)         62.4      34.4      0.55x  ███████████████████        orig
+                                            ███████████                rust
+M(5.4Mb)         67.4      39.2      0.58x  █████████████████████      orig
+                                            ████████████               rust
+L(18Mb)          83.7      55.8      0.67x  ██████████████████████████ orig
+                                            █████████████████          rust
+
+============================================================================================================
+6. mmap LOAD (-M) — search family only; median wall s, load = 'loaded the BWT' timestamp
+============================================================================================================
+
+-- mem -M -t4 --
+dataset      orig(s)  rust(s)   ratio  origLoad  rustLoad  origRSS  rustRSS
+---------------------------------------------------------------------------
+S(1.8Mb)       0.030    0.060   2.00x     0.000     0.000      5.4      5.9
+M(5.4Mb)       0.030    0.060   2.00x     0.000     0.001      9.8     10.8
+L(18Mb)        0.040    0.070   1.75x     0.000     0.002     25.5     27.8
+            orig       █████████████                  0.030s
+            rust       ██████████████████████████     0.060s
+            orig       █████████████                  0.030s
+            rust       ██████████████████████████     0.060s
+            orig       █████████████████              0.040s
+            rust       ██████████████████████████████ 0.070s
+
+-- sw -M -t4 --
+dataset      orig(s)  rust(s)   ratio  origLoad  rustLoad  origRSS  rustRSS
+---------------------------------------------------------------------------
+S(1.8Mb)       0.570    0.610   1.07x     0.000     0.000     62.5     34.8
+M(5.4Mb)       0.540    0.630   1.17x     0.000     0.001     67.1     39.8
+L(18Mb)        0.550    0.650   1.18x     0.000     0.002     83.7     57.6
+            orig       ██████████████████████████     0.570s
+            rust       ████████████████████████████   0.610s
+            orig       █████████████████████████      0.540s
+            rust       █████████████████████████████  0.630s
+            orig       █████████████████████████      0.550s
+            rust       ██████████████████████████████ 0.650s
+
+Rust -M vs Rust no-M load (L): see section 2 mem/sw rows — -M load ~0.02s both modes with
+hot page cache; -M prefaults whole index into RAM (if file <= MemAvailable/2, ADR-014),
+C -M is lazy (load ~0.000s, pages fault during queries). Total time is what counts above.
+
+============================================================================================================
+7. SUMMARY — rust/orig median time ratio (<1 = Rust faster)
+============================================================================================================
+  build  S(1.8Mb)=1.56x   M(5.4Mb)=1.29x   L(18Mb)=1.60x
+  ssa    S(1.8Mb)=0.23x   M(5.4Mb)=0.25x   L(18Mb)=0.23x
+  mem    S(1.8Mb)=1.67x   M(5.4Mb)=1.50x   L(18Mb)=1.60x
+  sw     S(1.8Mb)=1.13x   M(5.4Mb)=1.36x   L(18Mb)=1.03x
+  mem-M   S(1.8Mb)=2.00x   M(5.4Mb)=2.00x   L(18Mb)=1.75x
+  sw-M    S(1.8Mb)=1.07x   M(5.4Mb)=1.17x   L(18Mb)=1.18x
+
+Reading: Rust wins big on ssa (~4-5x), loses on build (SA engine, libsais-rs omp vs C OpenMP
+libsais) and slightly on mem/sw. -M does not change the ranking on hot-cache runs; it removes
+the words copy and prefaults RAM when available (ADR-014). All outputs byte-identical.

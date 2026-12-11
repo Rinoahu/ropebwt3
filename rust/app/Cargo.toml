@@ -1,0 +1,18 @@
+[package]
+name = "ropebwt3"
+version = "3.10.0"
+edition = "2021"
+
+[[bin]]
+name = "ropebwt3"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1"
+libsais-rs = "0.2.4"
+memmap2 = "0.9"
+
+[profile.release]
+opt-level = 3
+debug = false
+overflow-checks = false
