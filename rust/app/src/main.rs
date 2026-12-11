@@ -54,6 +54,9 @@ fn usage_top() {
          \x20   sw2        seed-chain-align with KSW2 DP (minimap2-style)\n\
          \x20   sw3        seed-chain-align with WFA DP\n\
          \x20   sw4        seed-chain-align with WFA2 DP (AVX2)\n\
+         \x20   sw2_h      heuristic sw2: ungapped X-drop HSP ranking, DP top-N only\n\
+         \x20   sw3_h      heuristic sw3: ungapped X-drop HSP ranking, DP top-N only\n\
+         \x20   sw4_h      heuristic sw4: ungapped X-drop HSP ranking, DP top-N only\n\
          \x20   mem        find maximal exact matches\n\
          \x20   hapdiv     haplotype diversity with sliding k-mers\n\
          \x20   suffix     find the longest matching suffix\n\
@@ -648,7 +651,7 @@ fn run_with_argv(argv: &mut [Vec<u8>]) -> i32 {
     // NOTE: handlers mutate the sub-slice via ketopt permutation; to reflect
     // permutation in the trailer CMD line we pass argv[1..] directly below.
     let ret = match cmd.as_slice() {
-        b"search" | b"sw" | b"sw2" | b"sw3" | b"sw4" | b"mem" | b"hapdiv" => {
+        b"search" | b"sw" | b"sw2" | b"sw3" | b"sw4" | b"sw2_h" | b"sw3_h" | b"sw4_h" | b"mem" | b"hapdiv" => {
             search::main_search(&mut argv[1..])
         }
         b"build" => build::main_build(&mut argv[1..]),
@@ -701,6 +704,9 @@ fn main() {
                 | b"sw2"
                 | b"sw3"
                 | b"sw4"
+                | b"sw2_h"
+                | b"sw3_h"
+                | b"sw4_h"
                 | b"mem"
                 | b"hapdiv"
                 | b"build"

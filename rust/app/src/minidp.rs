@@ -458,6 +458,39 @@ fn best_chain_overall(anchors_in: &[Anchor]) -> (i32, Vec<Anchor>) {
     best
 }
 
+/// Whether a chain spans at least 90% of the query. Always true for
+/// short queries (<10kb), where the original score-only acceptance
+/// behavior is preserved byte-for-byte.
+fn chain_coverage_ok(chain: &[Anchor], len: i32) -> bool {
+    if len < 10_000 {
+        return true;
+    }
+    if chain.is_empty() {
+        return false;
+    }
+    let span = chain.last().unwrap().qend as i64 - chain.first().unwrap().qstart as i64;
+    span as f64 >= 0.9 * len as f64
+}
+
+/// Prefer a coverage-complete chain over a higher-scoring partial one
+/// (long queries); otherwise prefer the higher chain score.
+fn chain_better(
+    sc: i32,
+    chain: &[Anchor],
+    best_sc: i32,
+    best_chain: &[Anchor],
+    len: i32,
+) -> bool {
+    let (a, b) = (
+        chain_coverage_ok(chain, len),
+        chain_coverage_ok(best_chain, len),
+    );
+    if a != b {
+        return a;
+    }
+    sc > best_sc
+}
+
 /// All chains found by iterative best-chain extraction per stored
 /// sequence (up to `max_per_sid` disjoint chains per seq), as
 /// (chain_score, anchors) pairs.
@@ -496,6 +529,170 @@ fn all_chains(anchors_in: &[Anchor], max_per_sid: usize) -> Vec<(i32, Vec<Anchor
     out
 }
 
+/// Shared intra-query thread budget (ADR-047): counts *extra* threads
+/// spawned beyond the calling/query worker threads, capped at `limit`.
+/// Parallel stages acquire non-blocking grants; when the pool is
+/// exhausted they fall back to the original sequential code. This lets
+/// a long query in the tail of a many-sequence batch borrow idle
+/// threads (strand/build parallelism) without nested oversubscription
+/// beyond `limit` extra threads in total.
+pub struct ThreadBudget {
+    limit: usize,
+    in_use: std::sync::atomic::AtomicUsize,
+}
+
+impl ThreadBudget {
+    pub fn new(limit: usize) -> Self {
+        ThreadBudget {
+            limit: limit.max(1),
+            in_use: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Grant up to `want` extra threads; returns the granted count.
+    pub fn acquire(&self, want: usize) -> usize {
+        loop {
+            let cur = self.in_use.load(std::sync::atomic::Ordering::Relaxed);
+            let grant = want.min(self.limit.saturating_sub(cur));
+            if grant == 0 {
+                return 0;
+            }
+            if self
+                .in_use
+                .compare_exchange_weak(
+                    cur,
+                    cur + grant,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return grant;
+            }
+        }
+    }
+
+    pub fn release(&self, n: usize) {
+        if n > 0 {
+            self.in_use
+                .fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Fair-share grant: at most half the budget (minus the calling
+    /// thread), so two concurrent align() calls (e.g. both strands)
+    /// cannot monopolize the pool the way a greedy full-budget
+    /// acquisition does.
+    pub fn fair_extra(&self) -> usize {
+        self.acquire((self.limit / 2).saturating_sub(1))
+    }
+
+    /// Account one query-level worker thread as in use (called by the
+    /// batch pipeline around compute_seq). Intra-query spawns only
+    /// draw from capacity genuinely idle beyond the active workers,
+    /// so saturated batches behave exactly as the sequential stages
+    /// did before intra-query parallelism existed (ADR-048).
+    pub fn enter(&self) {
+        self.in_use.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn exit(&self) {
+        self.in_use
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Order-preserving parallel map over task indices using scoped
+/// workers with dynamic claiming. With `workers <= 1` this is the
+/// plain sequential map (original code path semantics).
+fn parallel_map_indexed<T: Send, F>(n_tasks: usize, workers: usize, task: F) -> Vec<T>
+where
+    F: Fn(usize) -> T + Sync,
+{
+    if workers <= 1 || n_tasks == 0 {
+        return (0..n_tasks).map(&task).collect();
+    }
+    let workers = workers.min(n_tasks);
+    let counter = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<Option<T>>> =
+        std::sync::Mutex::new((0..n_tasks).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let counter = &counter;
+            let results = &results;
+            let task = &task;
+            scope.spawn(move || loop {
+                let i = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n_tasks {
+                    break;
+                }
+                let r = task(i);
+                results.lock().unwrap()[i] = Some(r);
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|o| o.unwrap())
+        .collect()
+}
+
+/// Ungapped X-drop HSP prescore for a candidate chain (BLAST-style
+/// heuristic stage, sw2_h/sw3_h/sw4_h only): scan the chain span
+/// ungapped along its diagonal(s) segment by segment, scoring
+/// matches/mismatches (N = -1), tracking the best running score and
+/// stopping when it falls more than XDROPOFF below the best.
+/// Anchor spans score as exact matches (trimmed like build_hit).
+/// Returns the best running score reached (>= 0).
+fn ungapped_hsp_score(chain: &[Anchor], f: &Fmi, seq: &[u8], pmatch: i32, pmis: i32) -> i32 {
+    const XDROPOFF: i32 = 20;
+    let (mut running, mut best) = (0i32, 0i32);
+    let mut q_cur = chain[0].qstart;
+    let mut ref_cur = chain[0].spos;
+    for a in chain {
+        if a.qstart > q_cur || a.spos > ref_cur {
+            let qgap = &seq[q_cur.max(0) as usize..a.qstart.max(q_cur) as usize];
+            let rlen_gap = (a.spos - ref_cur).max(0);
+            if !qgap.is_empty() && rlen_gap > 0 {
+                let rseg = backward_extract(f, a.row, rlen_gap);
+                for i in 0..qgap.len().min(rseg.len()) {
+                    let (qq, rr) = (qgap[i], rseg[i]);
+                    let s = if qq == rr && qq != 5 {
+                        pmatch
+                    } else if qq == 5 || rr == 5 {
+                        -1
+                    } else {
+                        -pmis
+                    };
+                    running += s;
+                    if running > best {
+                        best = running;
+                    }
+                    if best - running > XDROPOFF {
+                        return best;
+                    }
+                }
+            }
+            ref_cur = ref_cur.max(a.spos);
+            q_cur = q_cur.max(a.qstart);
+        }
+        let aq = a.qstart.max(q_cur);
+        let ar = a.spos.max(ref_cur);
+        let l = (a.qend - aq).min((a.spos + a.len() as i64 - ar) as i32);
+        if l > 0 {
+            running += pmatch * l;
+            if running > best {
+                best = running;
+            }
+            q_cur = aq + l;
+            ref_cur = ar + l as i64;
+        }
+    }
+    best
+}
+
 pub fn align(
     opt: &SwOpt,
     f: &Fmi,
@@ -504,13 +701,30 @@ pub fn align(
     min_len: i64,
     max_pos: i32,
     kernel: u8,
+    budget: &ThreadBudget,
+    heuristic: bool,
 ) -> SwRst {
     let mut rst = SwRst::default();
     let Some(sa) = f.ssa.as_deref() else {
         return rst;
     };
     let prof = prof_on();
-    let occ_cap: i64 = if max_pos > 0 { max_pos as i64 } else { 256 };
+    // Seed occurrence cap for normal seeding. Floored at 256 so a small
+    // -p (output hit cap, e.g. -p1) cannot starve seeding to occ<=1 and
+    // force the expensive fallback/retry cascade (ADR-042).
+    let occ_cap: i64 = if max_pos > 0 {
+        (max_pos as i64).max(256)
+    } else {
+        256
+    };
+    // High-occurrence retry cap: default 8192, user-overridable with -H
+    // (floored by occ_cap so the retry never accepts fewer occurrences
+    // than normal seeding already would).
+    let occ_cap_hi: i64 = if opt.hi_occ_cap >= 0 {
+        occ_cap.max(opt.hi_occ_cap)
+    } else {
+        occ_cap.max(8192)
+    };
     let t0 = std::time::Instant::now();
     // Fast path: hash-subsampled minimizers (1/16, then 1/8, 1/4),
     // backward-searched in the FM-index. Falls back to SMEM TG seeding for
@@ -530,6 +744,10 @@ pub fn align(
         SEED_W
     };
     let sketched = minimizer_positions(seq, seed_k, seed_w);
+    // Backward-search intervals from the primary pass, reused by the
+    // hi-occ retry search phase instead of re-searching the same
+    // sketched seeds (ADR-049).
+    let mut interval_cache: Vec<Option<(i64, i64)>> = vec![None; sketched.len()];
     if prof {
         N_SEED.fetch_add(sketched.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
@@ -537,27 +755,54 @@ pub fn align(
     let mut best: (i32, Vec<Anchor>) = (0, Vec::new());
     let mut abstain = false;
     let mut searched_cnt: usize = 0;
+    // Seeds whose occurrence count exceeded occ_cap: if every seed of a
+    // query is high-occurrence (e.g. a gene present in hundreds of exact
+    // copies in a huge database), normal seeding finds nothing although
+    // the query is present. Tracked to trigger the bounded
+    // high-occurrence retry below (and to suppress abstention).
+    let mut hi_occ_seen = false;
     // Nested density levels (1/64..1/1 of minimizers): each level only
     // searches positions not already searched at sparser levels.
     let masks = [63u64, 31, 15, 7, 3, 0];
     for (li, &mask) in masks.iter().enumerate() {
-        for &(p, key) in &sketched {
+        // Collect this level's seed positions first (cheap filters
+        // only), then search+locate them in parallel over indexed
+        // tasks; merged in task order, identical to the sequential
+        // loop when no thread budget is granted.
+        let mut task_pos: Vec<usize> = Vec::new();
+        for (si, &(_p, key)) in sketched.iter().enumerate() {
             if key & mask != 0 {
                 continue;
             }
             if li > 0 && key & masks[li - 1] == 0 {
                 continue; // already searched at a sparser level
             }
-            searched_cnt += 1;
+            task_pos.push(si);
+        }
+        searched_cnt += task_pos.len();
+        // Seed search+locate stays sequential: parallel random-access
+        // locates thrash page-cache locality on huge mmap indexes and
+        // regressed wall time there (ADR-050). Strand/build/probe
+        // parallelism is unaffected.
+        let granted = 0usize;
+        let hi_flag = std::sync::atomic::AtomicBool::new(false);
+        let per_seed = parallel_map_indexed(task_pos.len(), granted + 1, |ti| {
+            let si = task_pos[ti];
+            let p = sketched[si].0;
             let Some((kk, ll)) = backward_search(f, seq, p, seed_k) else {
-                continue;
+                return (None, Vec::new());
             };
             let occ = ll - kk;
-            if occ <= 0 || occ > occ_cap {
-                continue;
+            if occ <= 0 {
+                return (Some((kk, ll)), Vec::new());
             }
-            for (pos, row) in ssa::locate_rows(f, sa, kk, ll, occ_cap) {
-                anchors.push(Anchor {
+            if occ > occ_cap {
+                hi_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                return (Some((kk, ll)), Vec::new());
+            }
+            let anchors_v = ssa::locate_rows(f, sa, kk, ll, occ_cap)
+                .into_iter()
+                .map(|(pos, row)| Anchor {
                     sid: pos.sid,
                     spos: pos.pos,
                     qstart: p as i32,
@@ -565,8 +810,19 @@ pub fn align(
                     lo: kk,
                     hi: ll,
                     row,
-                });
+                })
+                .collect();
+            (Some((kk, ll)), anchors_v)
+        });
+        budget.release(granted);
+        if hi_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            hi_occ_seen = true;
+        }
+        for (ti, (interval, v)) in per_seed.into_iter().enumerate() {
+            if let Some(iv) = interval {
+                interval_cache[task_pos[ti]] = Some(iv);
             }
+            anchors.extend(v);
         }
         if anchors.len() >= 4 {
             let tc = std::time::Instant::now();
@@ -574,11 +830,16 @@ pub fn align(
             if prof {
                 add_t(&T_CHAIN, tc);
             }
-            if sc >= 40 && searched_cnt >= 64 {
+            if chain_better(sc, &chain, best.0, &best.1, len) {
+                best = (sc, chain);
+            }
+            if best.0 >= 40 && chain_coverage_ok(&best.1, len) && searched_cnt >= 64 {
                 // Require a minimum searched-seed pool before accepting:
                 // for short reads the sparsest level searches only a
                 // handful of seeds, yielding anchors on few loci only.
-                best = (sc, chain);
+                // For long queries also require span coverage: a sparse
+                // partial chain must not suppress denser seeding (which
+                // would extend it) or the fallback passes (ADR-043).
                 break;
             }
         }
@@ -586,7 +847,9 @@ pub fn align(
         // reads at quarter density. Threshold scales with expected random
         // bin occupancy so long reads on small references still abstain.
         let gate_now = (len > 200_000 && mask == 31) || (len <= 200_000 && mask == 3);
-        if gate_now && len > 5000 {
+        // High-occurrence seeds are positive evidence of presence (the
+        // query may be present in many copies); do not abstain then.
+        if gate_now && len > 5000 && !hi_occ_seen {
             let nbins = (f.acc[6] / 1000).max(1) as f64;
             let lam = anchors.len() as f64 / nbins;
             let thresh = (3.0f64).max((lam + 6.0 * (lam + 1.0).sqrt()).ceil()) as usize;
@@ -597,16 +860,30 @@ pub fn align(
             }
         }
     }
-    if best.0 < 40 && !abstain {
+    if (best.0 < 40 || !chain_coverage_ok(&best.1, len))
+        && !abstain
+        && !(len >= 100_000 && best.0 >= 40 && hi_occ_seen)
+    {
         // SMEM fallback with short MEMs: rescues anchors at identities
         // where 15-mer minimizers vanish (~65% identity over kb-scale).
         // Independent of -k: -k governs only the primary minimizer
         // seeding pass; fallbacks keep their own fixed parameters.
+        // Skipped for long (>=100kb) coverage-rescue queries with
+        // hi-occ evidence: the retry below anchors across the span
+        // far cheaper than an SMEM walk over megabases. Shorter
+        // queries keep the SMEM rescue (ADR-052: generalizing this
+        // skip to all lengths forced expensive retry locates on
+        // medium queries that SMEM rescues cheaply).
         let smem_min: i64 = min_len.clamp(5, 11);
         let mems = smem_tg(f, len as i64, seq, 1, smem_min);
         let mut anchors2: Vec<Anchor> = Vec::new();
+        let mut mem_tasks: Vec<(i32, i32, i64, i64)> = Vec::new();
         for m in &mems {
-            if m.size <= 0 || m.size > occ_cap {
+            if m.size <= 0 {
+                continue;
+            }
+            if m.size > occ_cap {
+                hi_occ_seen = true;
                 continue;
             }
             let qs = (m.info >> 32) as i32;
@@ -614,29 +891,42 @@ pub fn align(
             if qe <= qs {
                 continue;
             }
-            for (pos, row) in ssa::locate_rows(f, sa, m.x[0], m.x[0] + m.size, occ_cap) {
-                anchors2.push(Anchor {
+            mem_tasks.push((qs, qe, m.x[0], m.x[0] + m.size));
+        }
+        let granted = 0usize; // sequential seed locates (ADR-050)
+        let per_mem = parallel_map_indexed(mem_tasks.len(), granted + 1, |ti| {
+            let (qs, qe, lo, hi) = mem_tasks[ti];
+            ssa::locate_rows(f, sa, lo, hi, occ_cap)
+                .into_iter()
+                .map(|(pos, row)| Anchor {
                     sid: pos.sid,
                     spos: pos.pos,
                     qstart: qs,
                     qend: qe,
-                    lo: m.x[0],
-                    hi: m.x[0] + m.size,
+                    lo,
+                    hi,
                     row,
-                });
-            }
+                })
+                .collect::<Vec<Anchor>>()
+        });
+        budget.release(granted);
+        for v in per_mem {
+            anchors2.extend(v);
         }
         let tc = std::time::Instant::now();
         let (sc2, chain2) = best_chain_overall(&anchors2);
         if prof {
             add_t(&T_CHAIN, tc);
         }
-        if sc2 > best.0 {
+        if chain_better(sc2, &chain2, best.0, &best.1, len) {
             best = (sc2, chain2);
             anchors = anchors2;
         }
     }
-    if best.0 < 40 && !abstain {
+    if (best.0 < 40 || !chain_coverage_ok(&best.1, len))
+        && !abstain
+        && !(len >= 100_000 && best.0 >= 40 && hi_occ_seen)
+    {
         // k=11 minimizer retry (BLASTN-word-size seeding): at ~65% identity
         // exact 15-mers are too rare, 11-mers are not.
         let sketched11 = minimizer_positions(seq, 11, 4);
@@ -644,6 +934,7 @@ pub fn align(
         let masks11 = [31u64, 15, 7, 3, 0];
         let mut accepted = false;
         for (li, &mask) in masks11.iter().enumerate() {
+            let mut task_pos11: Vec<usize> = Vec::new();
             for &(p, key) in &sketched11 {
                 if key & mask != 0 {
                     continue;
@@ -651,15 +942,26 @@ pub fn align(
                 if li > 0 && key & masks11[li - 1] == 0 {
                     continue;
                 }
+                task_pos11.push(p);
+            }
+            let granted = 0usize; // sequential seed locates (ADR-050)
+            let hi_flag = std::sync::atomic::AtomicBool::new(false);
+            let per_seed = parallel_map_indexed(task_pos11.len(), granted + 1, |ti| {
+                let p = task_pos11[ti];
                 let Some((kk, ll)) = backward_search(f, seq, p, 11) else {
-                    continue;
+                    return Vec::new();
                 };
                 let occ = ll - kk;
-                if occ <= 0 || occ > occ_cap {
-                    continue;
+                if occ <= 0 {
+                    return Vec::new();
                 }
-                for (pos, row) in ssa::locate_rows(f, sa, kk, ll, occ_cap) {
-                    anchors11.push(Anchor {
+                if occ > occ_cap {
+                    hi_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Vec::new();
+                }
+                ssa::locate_rows(f, sa, kk, ll, occ_cap)
+                    .into_iter()
+                    .map(|(pos, row)| Anchor {
                         sid: pos.sid,
                         spos: pos.pos,
                         qstart: p as i32,
@@ -667,8 +969,15 @@ pub fn align(
                         lo: kk,
                         hi: ll,
                         row,
-                    });
-                }
+                    })
+                    .collect()
+            });
+            budget.release(granted);
+            if hi_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                hi_occ_seen = true;
+            }
+            for v in per_seed {
+                anchors11.extend(v);
             }
             if anchors11.len() >= 4 {
                 let tc = std::time::Instant::now();
@@ -676,21 +985,221 @@ pub fn align(
                 if prof {
                     add_t(&T_CHAIN, tc);
                 }
-                if sc >= 40 {
-                    if sc > best.0 {
-                        best = (sc, chain);
-                        anchors = std::mem::take(&mut anchors11);
-                    }
+                if chain_better(sc, &chain, best.0, &best.1, len) {
+                    best = (sc, chain);
                     accepted = true;
+                }
+                if accepted && chain_coverage_ok(&best.1, len) {
                     break;
                 }
             }
         }
-        if !accepted && best.0 < 40 {
+        if accepted {
+            anchors = anchors11;
+        } else if best.0 < 40 && anchors11.len() >= 4 {
             let (sc, chain) = best_chain_overall(&anchors11);
-            if sc > best.0 {
+            if chain_better(sc, &chain, best.0, &best.1, len) {
                 best = (sc, chain);
                 anchors = anchors11;
+            }
+        }
+    }
+    // High-occurrence retry: every seed of this query occurred more than
+    // occ_cap times (e.g. a gene with hundreds of exact copies in the
+    // index), so all seeding passes above discarded it and legacy `sw`
+    // finds it while sw2/sw3/sw4 missed it entirely. Re-seed sparsely
+    // with a raised per-seed occurrence cap, bounded by a total anchor
+    // budget; escalate seed density only until some copy chains >= 40.
+    // Runs only when nothing else anchored, so normal queries (and the
+    // abstention fast path for queries without high-occurrence seeds)
+    // are unaffected.
+    let mut hi_occ_mode = false;
+    if (best.0 < 40 || !chain_coverage_ok(&best.1, len)) && !abstain && hi_occ_seen {
+        // Budget scales with the cap (x8) so a copy occurring occ_cap_hi
+        // times can still collect several anchors per seed pass; at the
+        // default cap this is below the 262k floor and unchanged.
+        let total_budget: usize =
+            262_144usize.max(occ_cap_hi.saturating_mul(8).max(0) as usize);
+        let mut anchors_hi: Vec<Anchor> = Vec::new();
+        // Locate seeds in occurrence order (cheapest first) and stop
+        // early once enough distinct sids have enough anchors to chain
+        // across most of the query. The previous position-order loop
+        // spent the whole budget on the first seeds' occurrences,
+        // leaving no anchors beyond an early frontier of the query
+        // (truncated hits on long queries; ADR-042).
+        let need_per_sid: usize = (40 + seed_k - 1) / seed_k;
+        let cap_out: usize = if max_pos > 0 {
+            (max_pos as usize).min(2000)
+        } else {
+            2000
+        };
+        let need_sids: usize = cap_out.saturating_mul(2).max(64);
+        let mut sid_counts: std::collections::HashMap<i64, usize> =
+            std::collections::HashMap::new();
+        let mut quota_sids: usize = 0;
+        let (mut span_lo, mut span_hi) = (i64::MAX, i64::MIN);
+        let masks_hi = [63u64, 31, 15, 7, 3, 0];
+        for (li, &mask) in masks_hi.iter().enumerate() {
+            // Collect this level's seed positions, then search them in
+            // parallel (occurrence counts needed for ordering).
+            let mut seed_pos: Vec<usize> = Vec::new();
+            for (si, &(_p, key)) in sketched.iter().enumerate() {
+                if key & mask != 0 {
+                    continue;
+                }
+                if li > 0 && key & masks_hi[li - 1] == 0 {
+                    continue; // already searched at a sparser level
+                }
+                if anchors_hi.len() >= total_budget {
+                    break;
+                }
+                seed_pos.push(si);
+            }
+            let granted_s = 0usize; // sequential seed searches (ADR-050)
+            let searched = parallel_map_indexed(seed_pos.len(), granted_s + 1, |ti| {
+                let si = seed_pos[ti];
+                let p = sketched[si].0;
+                // Reuse the primary pass's interval when available
+                // (the retry otherwise re-searches every sketched seed).
+                let interval = match interval_cache[si] {
+                    Some(iv) => Some(iv),
+                    None => backward_search(f, seq, p, seed_k),
+                };
+                match interval {
+                    Some((kk, ll)) => {
+                        let occ = ll - kk;
+                        if occ > 0 && occ <= occ_cap_hi {
+                            Some((occ, p, kk, ll))
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                }
+            });
+            budget.release(granted_s);
+            let mut level: Vec<(i64, usize, i64, i64)> =
+                searched.into_iter().flatten().collect();
+            level.sort_unstable_by_key(|&(occ, p, _, _)| (occ, p));
+            // Spread equal-cost seeds across the query (bit-reversed
+            // index order) so early locates cover the full span even
+            // when occurrence counts tie (exact-copy databases).
+            if level.len() > 1 {
+                let bits = 64 - (level.len() as u64).leading_zeros();
+                let revbits = |mut x: u64| -> u64 {
+                    let mut r = 0u64;
+                    for _ in 0..bits {
+                        r = (r << 1) | (x & 1);
+                        x >>= 1;
+                    }
+                    r
+                };
+                let mut order: Vec<usize> = (0..level.len()).collect();
+                order.sort_unstable_by_key(|&i| (revbits(i as u64), i));
+                let sorted = level.clone();
+                for (dst, &src) in order.iter().enumerate() {
+                    level[dst] = sorted[src];
+                }
+            }
+            // Precompute per-seed locate caps in level order
+            // (deterministic budget allocation), locate in parallel,
+            // then merge in level order applying the quota/coverage
+            // early-stop truncation deterministically.
+            let mut caps: Vec<i64> = Vec::with_capacity(level.len());
+            {
+                let mut remaining = total_budget - anchors_hi.len();
+                for &(occ, _, _, _) in &level {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let c = occ.min(remaining as i64);
+                    caps.push(c);
+                    remaining -= c as usize;
+                }
+            }
+            let granted = 0usize; // sequential seed locates (ADR-050)
+            if granted > 0 {
+                let per_seed = parallel_map_indexed(caps.len(), granted + 1, |ti| {
+                    let (_occ, p, kk, ll) = level[ti];
+                    let cap_i = caps[ti];
+                    ssa::locate_rows(f, sa, kk, ll, cap_i)
+                        .into_iter()
+                        .map(|(pos, row)| Anchor {
+                            sid: pos.sid,
+                            spos: pos.pos,
+                            qstart: p as i32,
+                            qend: (p + seed_k) as i32,
+                            lo: kk,
+                            hi: ll,
+                            row,
+                        })
+                        .collect::<Vec<Anchor>>()
+                });
+                budget.release(granted);
+                'merge: for v in per_seed {
+                    for a in v {
+                        let c = sid_counts.entry(a.sid).or_insert(0);
+                        *c += 1;
+                        if *c == need_per_sid {
+                            quota_sids += 1;
+                        }
+                        span_lo = span_lo.min(a.qstart as i64);
+                        span_hi = span_hi.max(a.qend as i64);
+                        anchors_hi.push(a);
+                    }
+                    if quota_sids >= need_sids
+                        && span_hi != i64::MIN
+                        && (span_hi - span_lo) as f64 >= 0.9 * len as f64
+                    {
+                        break 'merge;
+                    }
+                }
+            } else {
+                for (ti, &(_occ, p, kk, ll)) in level.iter().enumerate().take(caps.len()) {
+                    let cap_i = caps[ti];
+                    for (pos, row) in ssa::locate_rows(f, sa, kk, ll, cap_i) {
+                        let c = sid_counts.entry(pos.sid).or_insert(0);
+                        *c += 1;
+                        if *c == need_per_sid {
+                            quota_sids += 1;
+                        }
+                        span_lo = span_lo.min(p as i64);
+                        span_hi = span_hi.max(p as i64 + seed_k as i64);
+                        anchors_hi.push(Anchor {
+                            sid: pos.sid,
+                            spos: pos.pos,
+                            qstart: p as i32,
+                            qend: (p + seed_k) as i32,
+                            lo: kk,
+                            hi: ll,
+                            row,
+                        });
+                    }
+                    if quota_sids >= need_sids
+                        && span_hi != i64::MIN
+                        && (span_hi - span_lo) as f64 >= 0.9 * len as f64
+                    {
+                        break;
+                    }
+                }
+            }
+            if anchors_hi.len() >= 4 {
+                let tc = std::time::Instant::now();
+                let (sc, chain_hi) = best_chain_overall(&anchors_hi);
+                if prof {
+                    add_t(&T_CHAIN, tc);
+                }
+                if sc >= 40 && chain_coverage_ok(&chain_hi, len) {
+                    break;
+                }
+            }
+        }
+        if !anchors_hi.is_empty() {
+            anchors.extend(anchors_hi);
+            let (sc, chain) = best_chain_overall(&anchors);
+            if chain_better(sc, &chain, best.0, &best.1, len) {
+                best = (sc, chain);
+                hi_occ_mode = true;
             }
         }
     }
@@ -736,6 +1245,17 @@ pub fn align(
     // wavefront), 2=WFA2 (AVX2 diagonal-vectorized wavefront). WFA/WFA2
     // fall back to KSW2 past their penalty caps.
     let seg_align = |qseg: &[u8], rseg: &[u8]| -> (i32, Vec<(u8, u32)>) {
+        // Exact-match fast path (ADR-051): for identical segments the
+        // global DP optimum is the all-match run, so returning it
+        // directly is output-identical to every kernel below while
+        // skipping O(len x band) DP on exact gaps/flanks (common for
+        // self/similar-copy hits). Kernels untouched as fallback.
+        if !qseg.is_empty() && qseg == rseg {
+            return (
+                pmatch * qseg.len() as i32,
+                vec![(7u8, qseg.len() as u32)],
+            );
+        }
         if kernel == 2 && qseg.len() + rseg.len() <= 1200 {
             let wp = crate::wfa::WfaParams {
                 match_: pmatch,
@@ -761,15 +1281,103 @@ pub fn align(
                 return (sc, ops);
             }
         }
-        let (sc, ops) = align_global(qseg, rseg, &params(seg_bw(qseg.len(), rseg.len())));
+        let first_bw = seg_bw(qseg.len(), rseg.len());
+        let (sc, ops) = align_global(qseg, rseg, &params(first_bw));
         if sc == crate::ksw2::NEG {
-            // Band unreachable (net length drift > band cap): retry wide.
-            let bw2 = (qseg.len() as i32 - rseg.len() as i32).abs()
+            // Band unreachable (net length drift > band cap): retry wider,
+            // but cap the band by the same 8M-cell budget as seg_bw
+            // (floored at the first-attempt band). The previous uncapped
+            // retry (bw ~ min_len/16) allocated multi-GB thread-local
+            // kernel scratch on long drifted segments -- x24 threads
+            // that was ~175GB RSS. If the capped band cannot even reach
+            // the end diagonal (or is no wider than the first attempt),
+            // return NEG and let the caller's consumption check
+            // soft-clip/drop the segment instead.
+            let diff = (qseg.len() as i64 - rseg.len() as i64).abs();
+            let want = diff
                 + 64
-                + (qseg.len().min(rseg.len()) as i32) / 16;
-            return align_global(qseg, rseg, &params(bw2));
+                + ((qseg.len().min(rseg.len()) as i64) / 16).min(500);
+            let rlen_i = rseg.len() as i64;
+            let bw_by_cells = ((8_000_000 / (rlen_i + 1) - 1) / 2).max(0);
+            let bw_cap = bw_by_cells.max(first_bw as i64);
+            let bw2 = want.min(bw_cap);
+            if bw2 <= first_bw as i64 || bw2 < diff {
+                return (crate::ksw2::NEG, Vec::new());
+            }
+            return align_global(qseg, rseg, &params(bw2.min(i32::MAX as i64) as i32));
         }
         (sc, ops)
+    };
+    // Terminal-k-mer occurrence rows grouped by stored seq (located
+    // once here, not per chain), for the probe. Built purely from the
+    // terminal k-mer's own occurrence count (ADR-044): whenever it
+    // exceeds occ_cap (the normal probe would skip it) its rows are
+    // located up to a dedicated probe cap decoupled from -H, so a
+    // conserved query terminus in a huge index cannot truncate hits.
+    let probe_cap: i64 = occ_cap_hi.max(1 << 20);
+    let probe_rows_hi: std::collections::HashMap<i64, Vec<(i64, i64)>> =
+        if len >= SEED_K as i32 {
+        let mut m: std::collections::HashMap<i64, Vec<(i64, i64)>> =
+            std::collections::HashMap::new();
+        if let Some((kk, ll)) =
+            backward_search(f, seq, (len - SEED_K as i32) as usize, SEED_K)
+        {
+            let occ = ll - kk;
+            if occ > occ_cap && occ <= probe_cap {
+                let granted = if occ > 4096 {
+                    budget.fair_extra()
+                } else {
+                    0
+                };
+                if granted > 0 {
+                    // Parallel locate over row chunks (indexed merge keeps
+                    // the sequential row order); sequential path below is
+                    // preserved verbatim when no budget is granted.
+                    let n_chunks = (granted + 1).min((occ / 1024).max(1) as usize);
+                    let chunk_len = ((occ + n_chunks as i64 - 1) / n_chunks as i64).max(1);
+                    let chunks: Vec<(i64, i64)> = (0..n_chunks)
+                        .map(|i| {
+                            let lo = kk + i as i64 * chunk_len;
+                            (lo, (lo + chunk_len).min(ll))
+                        })
+                        .filter(|&(lo, hi)| lo < hi)
+                        .collect();
+                    let results: std::sync::Mutex<Vec<Option<Vec<(crate::fm_index::Pos, i64)>>>> =
+                        std::sync::Mutex::new((0..chunks.len()).map(|_| None).collect());
+                    std::thread::scope(|scope| {
+                        for (ci, &(clo, chi)) in chunks.iter().enumerate() {
+                            if ci == 0 {
+                                continue; // main thread takes chunk 0 below
+                            }
+                            let results = &results;
+                            scope.spawn(move || {
+                                let rows =
+                                    ssa::locate_rows(f, sa, clo, chi, chi - clo);
+                                results.lock().unwrap()[ci] = Some(rows);
+                            });
+                        }
+                        let rows = ssa::locate_rows(f, sa, chunks[0].0, chunks[0].1, chunks[0].1 - chunks[0].0);
+                        results.lock().unwrap()[0] = Some(rows);
+                    });
+                    for rows in results.into_inner().unwrap().into_iter().flatten() {
+                        for (pos, row) in rows {
+                            m.entry(pos.sid).or_default().push((pos.pos, row));
+                        }
+                    }
+                    budget.release(granted);
+                } else {
+                    for (pos, row) in ssa::locate_rows(f, sa, kk, ll, occ) {
+                        m.entry(pos.sid).or_default().push((pos.pos, row));
+                    }
+                }
+                for v in m.values_mut() {
+                    v.sort_unstable();
+                }
+            }
+        }
+        m
+    } else {
+        std::collections::HashMap::new()
     };
     let build_hit = |chain: &[Anchor], chain_score: i32| -> Option<SwHit> {
         let mut ops: Vec<(u8, u32)> = Vec::new();
@@ -778,6 +1386,12 @@ pub fn align(
         let mut qoff0: i32 = 0;
         let mut q_cur: i32 = 0;
         let mut ref_start_on_seq: i64 = chain[0].spos;
+        // Block boundaries for optional local trimming (--local-trim):
+        // (ops_len, qpos, ref_pos, rseq_len, cum_score) at block edges.
+        let mut bounds: Vec<(usize, i32, i64, i64, i32)> = Vec::new();
+        if opt.local_trim {
+            bounds.push((0, 0, ref_start_on_seq, 0, 0));
+        }
         // Left segment: query prefix before the first anchor.
         let a0 = &chain[0];
         let row0 = a0.row;
@@ -860,6 +1474,11 @@ pub fn align(
                 q_cur = a0.qstart;
             }
         }
+        if opt.local_trim {
+            bounds[0].1 = qoff0;
+            bounds[0].2 = ref_start_on_seq;
+            bounds.push((ops.len(), q_cur, a0.spos, rseq.len() as i64, score));
+        }
         // Anchors with inter-anchor DP gaps.
         let mut ref_cur: i64 = a0.spos;
         for a in chain.iter() {
@@ -908,7 +1527,11 @@ pub fn align(
                 q_cur = aq + l;
                 ref_cur = ar + l as i64;
             }
+            if opt.local_trim {
+                bounds.push((ops.len(), q_cur, ref_cur, rseq.len() as i64, score));
+            }
         }
+        let (roff_before_right, rpos_before_right) = (rseq.len() as i64, ref_cur);
         // Right-end extension: probe the read's last k-mer; if it occurs on
         // the chain's stored sequence at the expected continuation, extract
         // the ref tail and DP-align the remaining query tail.
@@ -946,8 +1569,55 @@ pub fn align(
                 }
             }
         } else if q_cur < len && (len - q_cur) >= SEED_K as i32 {
+            // High-occurrence mode: the terminal k-mer's occurrence count
+            // exceeds occ_cap, so the search-based probe below would skip
+            // it and truncate every hit. Look up the terminal k-mer row
+            // for this chain's stored seq at the expected continuation
+            // locus in the precomputed map instead.
             let p_end = (len - SEED_K as i32) as usize;
-            if let Some((kk, ll)) = backward_search(f, seq, p_end, SEED_K) {
+            let mut probed = false;
+            if hi_occ_mode || !probe_rows_hi.is_empty() {
+                if let Some(v) = probe_rows_hi.get(&chain[0].sid) {
+                    let q_tail = (len - q_cur) as i64;
+                    let expected = ref_cur + q_tail - SEED_K as i64;
+                    let idx = v.partition_point(|&(p, _)| p < expected);
+                    let mut chosen: Option<(i64, i64)> = None;
+                    if idx > 0 {
+                        chosen = Some(v[idx - 1]);
+                    }
+                    if idx < v.len() {
+                        let c = v[idx];
+                        if chosen.map_or(true, |(p0, _)| (c.0 - expected).abs() < (p0 - expected).abs()) {
+                            chosen = Some(c);
+                        }
+                    }
+                    if let Some((ppos, row)) = chosen {
+                        if (ppos - expected).abs() <= 500 {
+                            let mut rseg =
+                                backward_extract(f, row, (ppos - ref_cur).max(0));
+                            rseg.extend_from_slice(&seq[p_end..p_end + SEED_K]);
+                            let qseg = &seq[q_cur as usize..];
+                            let t0 = std::time::Instant::now();
+                            let (sc, sops) = seg_align(qseg, &rseg);
+                            if prof {
+                                add_t(&T_KERNEL, t0);
+                            }
+                            let (cqc, crc) = ops_consume(&sops);
+                            if cqc as usize == qseg.len() && crc as usize == rseg.len() {
+                                score += sc;
+                                for &(op, l) in &sops {
+                                    push_op(&mut ops, op, l);
+                                }
+                                rseq.extend_from_slice(&rseg);
+                                q_cur = len;
+                                probed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !probed {
+                if let Some((kk, ll)) = backward_search(f, seq, p_end, SEED_K) {
                 if ll - kk <= occ_cap {
                     for (pos, row) in ssa::locate_rows(f, sa, kk, ll, occ_cap) {
                         if pos.sid == chain[0].sid {
@@ -976,6 +1646,74 @@ pub fn align(
                         }
                     }
                 }
+                }
+            }
+        }
+        if opt.local_trim {
+            bounds.push((
+                ops.len(),
+                q_cur,
+                rpos_before_right + (rseq.len() as i64 - roff_before_right),
+                rseq.len() as i64,
+                score,
+            ));
+            // Local conversion: keep only the max-scoring contiguous
+            // block range that includes at least one anchor block
+            // (blocks: 0=left, 1..=n=anchors, n+1=right tail). Weak
+            // ends are trimmed; weak middles flanked by strong blocks
+            // stay, as in true local alignment. Candidates: full
+            // range, Kadane over left+anchors, anchors+right, and
+            // anchors only (any valid range is covered by one).
+            let n_ab = chain.len();
+            let total_blocks = bounds.len() - 1;
+            let cum = |bi: usize| bounds[bi].4;
+            let kadane = |blo: usize, bhi: usize| -> (usize, usize, i32) {
+                let (mut best_s, mut best_e, mut best_sum) =
+                    (blo, blo + 1, cum(blo + 1) - cum(blo));
+                let (mut cur_s, mut cur_sum) = (blo, best_sum);
+                for b in blo + 1..bhi {
+                    let bs = cum(b + 1) - cum(b);
+                    if cur_sum < 0 {
+                        cur_s = b;
+                        cur_sum = bs;
+                    } else {
+                        cur_sum += bs;
+                    }
+                    if cur_sum > best_sum
+                        || (cur_sum == best_sum && (b + 1 - cur_s) > (best_e - best_s))
+                    {
+                        best_s = cur_s;
+                        best_e = b + 1;
+                        best_sum = cur_sum;
+                    }
+                }
+                (best_s, best_e, best_sum)
+            };
+            let mut best_range = (0usize, total_blocks, cum(total_blocks) - cum(0));
+            for cand in [
+                kadane(0, n_ab + 1),
+                kadane(1, total_blocks),
+                kadane(1, n_ab + 1),
+            ] {
+                let better = cand.2 > best_range.2
+                    || (cand.2 == best_range.2
+                        && (cand.1 - cand.0) > (best_range.1 - best_range.0));
+                if better {
+                    best_range = cand;
+                }
+            }
+            let (bs, be) = (best_range.0, best_range.1);
+            if bs != 0 || be != total_blocks {
+                let (op_s, op_e) = (bounds[bs].0, bounds[be].0);
+                let (ro_s, ro_e) = (bounds[bs].3 as usize, bounds[be].3 as usize);
+                ops.drain(..op_s);
+                ops.truncate(op_e - op_s);
+                rseq.drain(..ro_s);
+                rseq.truncate(ro_e - ro_s);
+                score = bounds[be].4 - bounds[bs].4;
+                qoff0 = bounds[bs].1;
+                q_cur = bounds[be].1;
+                ref_start_on_seq = bounds[bs].2;
             }
         }
         // Accept on DP score, or on strong colinear chain evidence alone
@@ -1042,18 +1780,143 @@ pub fn align(
     // seq), -p caps total hits (each hit carries one position here).
     let mut cand = all_chains(&anchors, 10);
     cand.sort_by_key(|(sc, _)| std::cmp::Reverse(*sc));
-    cand.truncate(200);
-    let mut hits: Vec<SwHit> = cand
-        .iter()
-        .filter_map(|(csc, ch)| build_hit(ch, *csc))
-        .collect();
+    // High-occurrence hits legitimately have hundreds of exact copies;
+    // the usual 200-chain candidate cap would silently drop most (and
+    // possibly the reported) copies, so widen it on that path only.
+    cand.truncate(if hi_occ_mode { 2000 } else { 200 });
+    if heuristic && cand.len() > 1 {
+        // BLAST-style heuristic stage (sw2_h/sw3_h/sw4_h only): score
+        // each candidate by ungapped X-drop HSP extension, rank
+        // descending (ties: chain score, then candidate order), and
+        // DP-build only the top N. N derives from the output cap:
+        // max(64, 8*max_pos) when -p is set, else 250. When the pool
+        // fits within N this is a no-op (identical to sw2-sw4).
+        let n_dp = if opt.top_n_dp > 0 {
+            (opt.top_n_dp as usize).min(cand.len())
+        } else if opt.top_n_dp == 0 {
+            cand.len()
+        } else if max_pos > 0 {
+            ((max_pos as usize).saturating_mul(8)).max(64).min(cand.len())
+        } else {
+            cand.len().min(250)
+        };
+        if n_dp < cand.len() {
+            let granted_h = if cand.len() >= 8 {
+                budget.fair_extra()
+            } else {
+                0
+            };
+            let scores = parallel_map_indexed(cand.len(), granted_h + 1, |ci| {
+                ungapped_hsp_score(&cand[ci].1, f, seq, pmatch, pmis)
+            });
+            budget.release(granted_h);
+            let mut ranked: Vec<(usize, i32, i32)> = scores
+                .iter()
+                .enumerate()
+                .map(|(ci, &hs)| (ci, cand[ci].0, hs))
+                .collect();
+            ranked.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
+            ranked.truncate(n_dp);
+            let old_cand = std::mem::take(&mut cand);
+            cand = ranked.iter().map(|&(ci, _, _)| old_cand[ci].clone()).collect();
+        }
+    }
+    // Build hits for every truncated candidate. Extra workers are
+    // drawn from the shared thread budget (granted = 0 keeps the
+    // sequential code below verbatim); results are merged in
+    // candidate order, so the stable score sort below sees identical
+    // input to the sequential path.
+    let granted = if cand.len() >= 8 {
+        budget.fair_extra()
+    } else {
+        0
+    };
+    let mut hits: Vec<SwHit> = if granted > 0 && cand.len() > 1 {
+        // Streaming parallel build: workers send finished hits over a
+        // bounded channel to a collector that maintains the deduped,
+        // score-ordered kept set incrementally (priority = (-score,
+        // cand_idx), exactly the order the sequential sort+dedup below
+        // uses). Retained hits are therefore bounded by the output cap
+        // plus in-flight builds, instead of every built candidate's
+        // rseq/cs being held until dedup. The sort+dedup below then
+        // runs unchanged (idempotent) on the streamed kept set.
+        let n_threads = (granted + 1).min(cand.len());
+        let hard_cap: usize = if hi_occ_mode { 2000 } else { 1000 };
+        let cap_out: usize = if max_pos > 0 {
+            (max_pos as usize).min(hard_cap)
+        } else {
+            hard_cap
+        };
+        let dup_pair = |a: &SwHit, b: &SwHit| -> bool {
+            if a.pos.is_empty() || b.pos.is_empty() {
+                return false;
+            }
+            let (qs, qe) = (b.qoff[0], b.qoff[0] + b.qlen);
+            let (es, ee) = (a.qoff[0], a.qoff[0] + a.qlen);
+            let ov = (qe.min(ee) - qs.max(es)).max(0);
+            ov as f64 > 0.5 * (b.qlen.min(a.qlen) as f64)
+                && (b.pos[0].sid >> 1) == (a.pos[0].sid >> 1)
+        };
+        let counter = std::sync::atomic::AtomicUsize::new(0);
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<(usize, Option<SwHit>)>(2 * n_threads);
+        let streamed = std::thread::scope(|scope| {
+            for _ in 0..n_threads {
+                let tx = tx.clone();
+                let counter = &counter;
+                let cand = &cand;
+                let build_hit = &build_hit;
+                scope.spawn(move || loop {
+                    let i = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= cand.len() {
+                        break;
+                    }
+                    let r = build_hit(&cand[i].1, cand[i].0);
+                    if tx.send((i, r)).is_err() {
+                        break;
+                    }
+                });
+            }
+            drop(tx);
+            let mut kept: Vec<(usize, SwHit)> = Vec::new();
+            while let Ok((idx, opt_hit)) = rx.recv() {
+                let Some(hit) = opt_hit else { continue };
+                let blocked = kept.iter().any(|(ei, eh)| {
+                    (eh.score > hit.score || (eh.score == hit.score && *ei < idx))
+                        && dup_pair(eh, &hit)
+                });
+                if blocked {
+                    continue;
+                }
+                kept.retain(|(ei, eh)| {
+                    !((hit.score > eh.score || (hit.score == eh.score && idx < *ei))
+                        && dup_pair(&hit, eh))
+                });
+                let pos = kept
+                    .iter()
+                    .position(|(ei, eh)| {
+                        eh.score < hit.score || (eh.score == hit.score && *ei > idx)
+                    })
+                    .unwrap_or(kept.len());
+                kept.insert(pos, (idx, hit));
+                kept.truncate(cap_out);
+            }
+            kept.into_iter().map(|(_, h)| h).collect::<Vec<SwHit>>()
+        });
+        budget.release(granted);
+        streamed
+    } else {
+        cand.iter()
+            .filter_map(|(csc, ch)| build_hit(ch, *csc))
+            .collect()
+    };
     hits.sort_by_key(|h| std::cmp::Reverse(h.score));
     let mut kept: Vec<SwHit> = Vec::new();
     for h in hits {
         if max_pos > 0 && kept.len() >= max_pos as usize {
             break;
         }
-        if kept.len() >= 1000 {
+        if kept.len() >= if hi_occ_mode { 2000 } else { 1000 } {
             break;
         }
         let qs = h.qoff[0];

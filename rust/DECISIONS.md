@@ -554,3 +554,453 @@ hit instead of panicking the whole run. Legacy `sw` untouched.
 Consequences: demo/vp4/repetitive/H100/short-query outputs unchanged;
 indel-rich fuzz (2400 queries) shows zero invariant violations after
 the fix (one before); cargo test 15/15, battery3 ALL OK, clippy clean.
+
+## ADR-038: High-occurrence seeding retry in sw2/sw3/sw4
+Status: accepted (2026-12-11)
+Context: Legacy `sw` found a 1680bp exact gene (`rh:i:537`, i.e. its seed
+occurs 537 times in the huge index) that sw2/sw3/sw4 missed entirely.
+Root cause: every seed of the query occurs > occ_cap (256 default), so
+the primary minimizer pass, SMEM fallback, and k=11 retry all discard
+every seed. Reproduced at small scale: a gene in 600 exact copies —
+legacy sw emits 1200 lines, sw2/sw3/sw4 emit 0.
+Decision: track high-occurrence seeds (occ > occ_cap) across all seeding
+passes; suppress the abstention gate when seen; if still unanchored,
+re-seed sparsely (nested minimizer masks) with occ cap raised to
+max(occ_cap, 8192) under a 262k-anchor budget, escalating density only
+until a copy chains >= 40. On that path only, widen the multi-hit
+candidate/kept caps from 200/1000 to 2000 and verify the terminal-kmer
+right probe via a once-per-query row map grouped by stored seq (the
+probe search is itself occurrence-capped). Normal queries never enter
+this path; absent queries without high-occurrence seeds keep the fast
+abstention path.
+Consequences: synthetic 600-copy repro — sw2/sw3/sw4 emit all 1200 hits
+with loci identical to legacy sw, full-length ends (~2s vs 0.4s legacy
+on the 16MB test index); demo/vp4/repetitive/short-query outputs
+unchanged; cargo test 15/15.
+
+## ADR-039: User-defined high-occurrence seed cap (-H) for sw2/sw3/sw4
+Status: accepted (2026-12-11)
+Context: ADR-038's retry cap was hard-coded at 8192 occurrences; a
+database containing millions of copies of the same sequence would
+still miss hits there. User requested a parameter to define the cutoff.
+Decision: new `-H INT` / `--hi-occ-cap INT` (sw2-sw4 only; rejected as
+unknown option for legacy sw/mem/hapdiv like -z). Stored as
+SwOpt.hi_occ_cap (i64, -1 = unset). occ_cap_hi is computed once in
+minidp::align as occ_cap.max(user value) when set, else
+occ_cap.max(8192) — identical to prior behavior when unset, and used
+consistently by the retry seeding and the terminal-k-mer probe map.
+The retry anchor budget scales with the cap:
+max(262144, occ_cap_hi * 8) saturating (unchanged at defaults), so
+copies at the cap can still collect multiple anchors and chain.
+-H0 disables the retry (cap floored at occ_cap). Output hit caps in
+hi mode remain 2000, with -p applied on top.
+Consequences: synthetic gene-in-9000-copies index — default sw2 misses
+(0 lines, occ 9000 > 8192), `-H20000`/`--hi-occ-cap=20000` finds hits in
+sw2/sw3/sw4 (4000 lines = 2000 hi-mode cap x 2 queries, full-length at
+the exact locus, ~18s/query-pair vs legacy sw 18000 lines in 7s);
+600-copy repro and demo outputs unchanged; cargo test 15/15;
+battery3 ALL OK; legacy sw usage/help byte-identical.
+
+## ADR-040: Intra-query parallelism phase 1 for sw2/sw3/sw4 (opt-in by thread budget, sequential fallback preserved)
+Status: accepted (2026-12-11)
+Context: A single 4.6Mb query ran 1949s on 1 core despite -t24
+(batch-of-one sequential path; both strands and all align stages
+sequential). User approved phase-1 intra-query parallelism only,
+with the legacy sequential code preserved as fallback.
+Decision: thread budget split in compute_and_write_batch —
+qworkers = min(n_threads, n_seqs), intra = n_threads/qworkers
+(single-seq batches get the full budget; batches with >= n_threads
+seqs get intra=1 = original behavior verbatim). minidp::align takes
+intra_threads. Parallelized, each with the original sequential code
+kept as the intra<=1 branch: (a) both-strand runs concurrently in
+compute_seq (each on half the budget; sequential in-place revcomp
+post-state reproduced), (b) build_hit over candidate chains via
+indexed parallel map (results merged in candidate order, so the
+stable score sort/dedup see identical input), (c) terminal-k-mer
+probe-map locates over row chunks (occ > 4096 only). No new
+dependencies (std::thread::scope pattern already used in search.rs).
+Consequences: single-query hi-occ test (9000 copies, -H20000 -b):
+-t1 16.4s/1 core -> -t8 6.6s wall (CPU 16.5s), outputs byte-identical
+(-t1 vs -t8); demo sw2 -t1 vs -t24 identical; hiocc600 -b -t24
+identical (1200 lines); legacy sw -b -t8 identical; cargo test
+15/15; battery3 ALL OK on rerun (one transient build -n2 flake,
+known C-side issue). Remaining serial stages (seed locates outside
+hi mode, SMEM walk, chaining sorts) cap further scaling — phases
+2/3 (parallel seed locates, per-sid chaining) not yet done.
+
+## ADR-041: Cap wide-band retry scratch + stream parallel build results
+Status: accepted (2026-12-11)
+Context: Threaded genome self-search (ADR-040) ran 10.6x faster but
+peak RSS rose 19GB -> 175GB (172GB without --seq, ruling out retained
+rseq). Root cause: seg_align's wide-band retry used
+bw2 = |diff| + 64 + min_len/16 with no budget cap; the AVX2 kernel's
+thread-local traceback buffer is ~(qlen+tlen) x n_col x 16 bytes,
+~10GB for a 268kb drifted segment, retained per worker thread
+(24 threads -> ~175GB). The parallel build also retained every
+built candidate hit until dedup. User approved fix (1) capped retry
+plus streaming build results.
+Decision: (a) Wide retry band capped seg_bw-style: want =
+|diff| + 64 + min(min_len/16, 500); bw2 = min(want, max(first_bw,
+8M-cell-budget band)); if bw2 <= first_bw or bw2 < |diff|, return
+NEG with no retry allocation (caller's consumption check soft-clips
+or drops the segment). Retry scratch now never exceeds roughly the
+first attempt's. (b) Parallel build_hit streams results over a
+bounded mpsc channel to a collector maintaining the deduped kept
+set incrementally at priority (-score, cand_idx) -- identical
+semantics to the sequential sort+dedup -- so retained hits are
+bounded by the output cap plus in-flight builds. Sequential
+(intra<=1) collect-all path preserved verbatim; downstream
+sort+dedup unchanged and idempotent on the streamed set.
+Consequences: hi9000 single-query -H20000 -b -p1: -t1 vs -t8 outputs
+identical (top hit exact); streaming -t8 output matches pre-stream
+parallel output (2000 lines); demo/hiocc600 -t24 identical; cargo
+test 15/15; battery3 ALL OK. Wide-retry segments whose drift exceeds
+the capped band now fail consumption and soft-clip/drop instead of
+allocating unbounded scratch (accuracy trade-off accepted to bound
+memory); very long first-attempt segments (bw floor 50) can still
+hold ~0.75GB scratch per worker.
+
+## ADR-043: Coverage-aware acceptance for long queries (partial-hit truncation fix)
+Status: accepted (2026-12-11)
+Context: After ADR-042, the 4.6Mb self-search still returned only
+0..2568168 (55%): the primary pass breaks at the first mask level
+whose best chain scores >=40, with no span-coverage requirement, so
+a sparse partial chain (anchors from occ<=256 seeds concentrated in
+the first half) suppressed all denser masks and every fallback;
+the terminal probe then failed (occ > occ_cap) and the hit ended
+at the last anchor. Same early-break existed in the k=11 retry.
+Decision: for queries >=10kb, chain acceptance/breaks in primary,
+k=11, and hi-occ retry now also require coverage (chain span >=90%
+of query length); best-chain selection prefers a coverage-complete
+chain over a higher-scoring partial one (chain_better); SMEM/k11/
+retry triggers fire on (score<40 OR coverage incomplete). Queries
+<10kb always coverage-ok, so short-query behavior is unchanged.
+The terminal-k-mer probe map is now also built whenever
+hi_occ_seen (not only hi_occ_mode), so a primary/SMEM-derived chain
+can still extend its tail when the terminal k-mer's occ exceeds
+occ_cap but is within occ_cap_hi.
+Consequences: new discriminating test (50kb query, first half unique
+occ=1, second half in 1000 copies, -p1): full-length 50000/50000 hit
+(previously truncated at 25000) in 0.8s via the SMEM rescue the
+coverage trigger now permits; demo/hiocc600/hi9000 outputs identical;
+cargo test 15/15; battery3 ALL OK. Long queries whose best chain
+stays coverage-incomplete now pay for denser masks + fallbacks
+instead of truncating early (correctness over speed); the genome
+self-search is expected to reach ~full length via denser primary
+anchors and/or the retry's spread anchors plus probe extension.
+
+## ADR-042: Fix hi-occ retry budget frontier + decouple occ_cap from -p
+Status: accepted (2026-12-11)
+Context: Self-alignment of NC_000913.3 (4.6Mb) against the Ecoli index
+with `-p1 -H8192` returned only the prefix 0..268238. Two coupled
+causes: (a) -p sets occ_cap directly (minidp line 513), so -p1 made
+normal seeding accept only occ<=1 seeds, starving primary/SMEM/k11
+in a pangenome index and forcing the hi-occ retry; (b) the retry
+located seeds in sketched (query-position) order, each locating ALL
+its occurrence rows, so the 262144-anchor budget was consumed by
+the first ~65 seeds' occurrences and no anchors existed beyond
+~268kb. User approved fixing both.
+Decision: (a) occ_cap = max(256, max_pos) when -p set (256 default);
+-p now purely caps output hits for small values. (b) Retry locates
+per mask level in occurrence order (cheapest seeds first, ties by
+position, then bit-reversed spread across the query) with an early
+stop once >= 2*cap_out distinct sids (floor 64) have >=
+ceil(40/seed_k) anchors AND located anchors span >=90% of the query;
+budget formula and chain>=40 mask escalation unchanged. RAM bound
+unchanged (budget cap identical; early stop only locates less).
+Consequences: frontier regression test (4000 copies of a 50kb
+sequence, -H6000 -p1): full-length 50000/50000 hit at the exact
+locus with anchors=20000 (5 seeds x 4000 copies, early stop) vs
+262k budget burn truncated at the frontier before; demo/hiocc600/
+hi9000 outputs identical to pre-fix; cargo test 15/15; battery3
+ALL OK. Note: their genome command should now anchor genome-wide
+in the primary pass (occ<=256 seeds) and skip the retry entirely.
+
+## ADR-044: Coverage 99% + probe cap decoupled from -H (identical-sequence tail truncation)
+Status: accepted (2026-12-11)
+Context: After ADR-043 the genome self-search reached 97.3%
+(0..4515241, perfect over covered span) but still not full length:
+seeding stopped at the 90% coverage threshold, and the right-end
+probe -- the only tail-filling mechanism -- was rejected by both
+occurrence gates (normal occ<=256; map occ<=occ_cap_hi=8192) because
+the conserved terminal 15-mer occurs >8192 times in the index.
+Decision: (a) long-query coverage acceptance raised 90% -> 99% in
+chain_coverage_ok and in the hi-occ retry quota early-stop.
+(b) Probe map decoupled from -H: built purely from the terminal
+k-mer's own occurrence count -- whenever occ > occ_cap (normal
+probe would skip) its rows are located up to probe_cap =
+max(occ_cap_hi, 1<<20), once per strand (parallel over row chunks
+above 4096 rows, as before). Short queries (<10kb) unchanged:
+coverage always ok and probe trigger unchanged in effect.
+Consequences: new discriminating test (50kb query, terminal 15-mer
+occ=10001 > 8192): full-length 50000/50000 hit (previously truncated
+at the last anchor before the terminal fragment); covtest still
+full-length; demo/hiocc600/hi9000 identical; cargo test 15/15;
+battery3 ALL OK on rerun (one transient build -n2 flake). Their
+genome command is now expected to produce the full 4641652bp hit:
+anchors span >=99% and the probe map (cap 1M) locates the terminal
+row despite occ > 8192.
+
+## ADR-046: Phase A scheduling for mixed-length batches (LPT + retained-bytes window + larger sub-batches)
+Status: accepted (2026-12-11)
+Context: On a fasta with thousands of sequences of length
+300..300000, sw2 utilized only ~2-8 of 24 threads. Causes in
+compute_and_write_batch: (a) static intra=1 whenever the batch had
+>= n_threads sequences, so long sequences ran fully single-threaded;
+(b) the ordered pipeline claimed sequences in file order but could
+not claim more than 2*n_threads past the next unwritten sequence,
+so one long head sequence stalled all workers (head-of-line
+blocking); (c) sub-batches capped at 4Mb/4096 seqs with a full
+barrier between them, repeating ramp-up/tail idle phases.
+Decision (scheduling only; align() untouched): claim order is
+longest-first (batch lengths known upfront; writer still emits in
+input order); the claim gate is retained completed-but-unwritten
+result bytes (cap 256MB, head sequence always bypasses it) instead
+of a sequence-count window; sub-batch caps raised to 64Mb bases /
+65536 seqs (retained raw sequences ~1 byte/base). The static
+intra split from ADR-040 is unchanged (intra=1 when n>=threads;
+single-seq batches still get the full intra budget).
+Consequences: mixed-length A/B test (20x 50kb longs interleaved
+with 2000x 300bp shorts vs covtest index, -t8): wall 17.3s -> 3.9s,
+average cores 1.6 -> 7.8 of 8, output byte-identical; cargo test
+15/15; battery3 ALL OK; hiocc600 output identical. Remaining
+headroom: long sequences in many-sequence batches still run with
+intra=1 (strands sequential) -- Phase B (strand tasks) / Phase C
+(dynamic intra permits) not yet done.
+
+## ADR-047: Phase B+C intra-query parallelism (strand permits, fair-share grants, parallel seed locates)
+Status: accepted (2026-12-11)
+Context: Phase A left long sequences in many-sequence batches fully
+single-threaded (static intra=1), so mixed-length batches spent
+their tail with only the long-sequence workers busy. Greedy
+full-budget permit acquisition also regressed the single-query
+case (one strand monopolized permits; 11.8s vs 7.0s Phase-1 split).
+Decision: replace the static intra split with a shared
+ThreadBudget (counts extra spawned threads, limit = n_threads).
+compute_seq runs both strands concurrently for long sequences
+(>=4kb) when a permit is granted; align stages (probe locate,
+build_hit, and now primary/SMEM/k11/retry seed search+locate via
+an indexed parallel_map helper with deterministic merge order)
+draw fair-share grants (at most limit/2 workers per stage) from
+the same pool, falling back to the original sequential loops when
+no grant is available. Retry budget caps are precomputed
+deterministically in occ order; quota/coverage truncation applies
+at merge in level order. SMEM/k11 fallbacks are skipped for long
+(>=100kb) coverage-rescue queries when hi-occ evidence exists
+(retry-first, far cheaper than an SMEM walk over megabases).
+Consequences: single-query hi9000 -p1 -t8: 5.3s (vs 7.0s Phase-1
+static split, 11.8s greedy permits), output identical; mixed
+4804-seq batch at -t8 unchanged wall (already core-saturated by
+query parallelism on this 8-core box; strand/seed parallelism
+targets the long-query tail on larger thread counts); demo-era
+corpora and hiocc600 outputs identical; cargo test 15/15;
+battery3 ALL OK.
+
+## ADR-045: Optional local trimming of chained alignments (--local-trim)
+Status: accepted (2026-12-11)
+Context: sw2-sw4 align inter-anchor segments globally, so weak
+regions between anchors are always kept in the final alignment;
+user asked how to convert that to local alignment behavior.
+Decision: opt-in `--local-trim` (sw2-sw4 only, rejected for legacy
+sw/mem like -z; default off). build_hit records block boundaries
+during assembly (ops/qpos/refpos/rseq_len/cum_score at left-segment,
+per-anchor, and right-tail edges); when enabled, the max-scoring
+contiguous block range that includes at least one anchor block
+(Kadane over left+anchors / anchors+right / anchors-only windows
+plus the full range) is kept and ops/rseq are drained/truncated to
+it before acceptance and the consumption invariant, which still
+holds by construction. No kernel changes: block scores are the
+actual per-segment kernel scores (KSW2/WFA/WFA2 mixed as before).
+Consequences: synthetic weak-flank test (exact 10kb middle, unrelated
+10kb flanks): flag off keeps the forced global left flank
+(q 0..20000, mlen 12527/blen 21624); flag on trims to the perfect
+middle (q 10000..20000, 10000/10000). Default-off outputs identical
+on demo/hiocc600; cargo test 15/15; battery3 ALL OK. Trade-off:
+divergent long alignments whose global score is negative but real
+(chain-accepted) can be trimmed to a short best subsegment when
+the flag is on -- hence opt-in, not default.
+
+## ADR-052: Revert SMEM/k11 skip generalization (keep exact fast path)
+Status: accepted (2026-12-11)
+Context: ADR-051 item 2 generalized the retry-first skip to all
+lengths. On the user's mixed-length workload the revised code ran
+>240min CPU without finishing (vs 79min CPU / 4m27s wall for the
+ADR-050 binary on the genome command). Local A/B isolated the
+cause: medium queries (10-100kb) with a partial >=40 chain and
+hi-occ evidence now skip the cheap SMEM rescue (occ<=256 MEM
+locates) and instead burn the retry's 262k sequential locates on
+the huge mmap index; the generalized skip made the mixed2 test
+3.3x slower locally (32.1s vs 9.8s) and changed long-query anchor
+pools (extra B-copy hits, top hit 49987 vs 50000).
+Decision: restore the len>=100000 gate on both SMEM and k11 skips
+(ADR-047/050 behavior: SMEM walk over megabases is the expensive
+case the retry-first shortcut exists for; below 100kb SMEM/k11
+rescues are cheap and supersede retry locates). The exact-match
+fast path in seg_align is retained (provably output-identical;
+frontier workload 32.8s -> 15.0s locally).
+Consequences: mixed2 back to 10.2s with output identical to the
+pre-ADR-051 binary (4804 lines); frontier/covtest outputs identical;
+cargo test 15/15; battery3 ALL OK.
+
+## ADR-053: Heuristic variants sw2_h/sw3_h/sw4_h (ungapped X-drop HSP ranking + top-N DP)
+Status: accepted (2026-12-11)
+Context: User requested BLAST-style heuristic stages as separate
+commands, leaving sw2-sw4 untouched: (1) ungapped X-drop HSP
+extension on candidate seeds to score them, (2) sort candidates by
+that score descending, (3) DP only the top N.
+Decision: new Algo variants Sw2H/Sw3H/Sw4H (commands sw2_h/sw3_h/
+sw4_h; -z/-H/--local-trim and SAM/PAF writers shared with sw2-sw4).
+After the existing chain-score pool truncation (200/2000), when the
+pool exceeds N, each candidate is prescored by ungapped_hsp_score:
+segment-wise diagonal scan (backward_extract per gap, anchor spans
+exact) with running-score X-drop (X=20, stop + traceback best) --
+extraction is the only BWT work, no DP. Candidates rank by
+(-hsp_score, -chain_score, cand_idx); DP builds only the top N
+where N = max(64, 8*max_pos) capped by pool when -p set, else 250.
+When pool <= N the prescore is skipped entirely (identical to
+sw2-sw4). Downstream streaming build/sort/dedup unchanged; the
+ranked order becomes the candidate order for tie-breaking.
+Consequences: hiocc600 sw2_h emits 500 lines (250/query, all
+full-length; sw2 emits 1200) in 3.5s; hi9000 -p1 top hit identical
+to sw2; mixed2 shorts identical and longs full-length via the
+SMEM path (pool of 1, prescore skipped); sw3_h/sw4_h smoke tests
+pass (500 lines each); original sw2 output byte-identical;
+cargo test 15/15; battery3 ALL OK. Trade-off: candidates ranked
+below N by ungapped HSP score are never DP'd, so a hit whose
+gapped DP would outscore its ungapped prescore can be missed --
+the standard BLAST heuristic bargain, confined to the _h commands.
+
+## ADR-054: User-defined DP top-N for heuristic variants (-Q/--dp-topn)
+Status: accepted (2026-12-11)
+Context: ADR-053's top-N was hard-coded derived (max(64, 8*max_pos)
+or 250). User requested a parameter to control it directly.
+Decision: new `-Q INT` / `--dp-topn INT` (SwOpt.top_n_dp, i64,
+-1 = unset), accepted only for sw2_h/sw3_h/sw4_h (unknown-option
+error elsewhere, like -z/-H). Semantics in the heuristic prescore
+stage: value > 0 caps DP builds at exactly that many top-HSP
+candidates (min with pool size); 0 = no cap (DP the whole pool,
+prescore skipped, identical to sw2-sw4); unset keeps the ADR-053
+derived formula. Usage shows the effective default.
+Consequences: hiocc600 sw2_h -Q10 emits 20 lines (10/query, all
+full-length); -Q0 output byte-identical to sw2 (1200 lines);
+hi9000 -Q5 -p1 top hit identical to sw2; sw2 (non-heuristic) with
+-Q rejected (no output); cargo test 15/15; battery3 ALL OK. Genome-scale (>=100kb) queries
+keep the retry-first shortcut as before.
+
+## ADR-049: Revert coverage threshold to 90% + primary interval cache for retry
+Status: accepted (2026-12-11)
+Context: On the huge Ecoli index the revised algorithm took
+9m27s/3908s CPU -> 15m49s/8934s CPU vs the previous version: total
+CPU work more than doubled, wall worsened despite ~9 avg cores.
+Attribution: ADR-043's 99% coverage acceptance forces every long
+query whose sparse-mask chain is partial to exhaust all primary
+mask levels and then pay SMEM + k11 + retry searches, whereas the
+previous 90% threshold (and the ADR-044 decoupled probe, which
+fills the tail) reached the same full-length hit far cheaper; the
+retry also re-searched every sketched seed the primary pass had
+already searched.
+Decision: coverage acceptance back to 90% (chain_coverage_ok and
+the retry quota stop; probe-cap decoupling from ADR-044 retained,
+so tails beyond the last anchor still extend to full length when
+the terminal k-mer is within the probe cap). Primary pass now
+caches backward-search intervals per sketched seed; the retry
+search phase reuses them instead of re-searching.
+Consequences: frontier workload (4000 copies x 50kb, -H6000 -p1
+-t8): wall 47.8s -> 32.8s vs pre-fix binary, output identical
+(full-length); covtest and hi9000-q1 outputs identical; cargo test
+15/15 (warning-free build); battery3 ALL OK. Long queries whose
+best chain stays below 90% span still pay full escalation, now
+without the duplicate retry searches.
+
+## ADR-050: Sequential seed locates (revert parallel seed search/locate)
+Status: accepted (2026-12-11)
+Context: After ADR-049 the huge-Ecoli run was still slow
+(16m07s wall / 9104s CPU vs 9m27s / 3908s for the pre-Phase-B
+binary): total CPU work more than doubled while sys time stayed
+negligible, ruling out I/O wait. Attribution: Phase B/C parallel
+seed search+locate (primary/SMEM/k11/retry) runs dozens of
+concurrent dependent random-access LF-walk locates over a huge
+mmap'd index; the concurrent working sets thrash page-cache/L3
+locality that the sequential seed-order access pattern enjoyed,
+and stall cycles are charged as user CPU. Local small indexes
+(fit in cache) showed no regression, which is why local A/B tests
+missed it.
+Decision: seed search+locate stages (primary, SMEM anchors, k=11,
+hi-occ retry search and locate) are sequential again (granted=0,
+workers=1 through the same indexed-map helpers, preserving merge
+order and the retry quota early-stop in the sequential branch).
+Strand parallelism, build_hit streaming parallelism, and probe-map
+parallel locates are retained (probe locates are confined to one
+SA interval's contiguous row range, preserving locality).
+Consequences: frontier workload (4000 copies x 50kb, -H6000 -p1
+-t8): 35.6s vs 47.8s pre-ADR-049 binary and 32.8s with parallel
+locates (local index fits cache, so sequential locates cost a few
+percent there), output identical full-length; mixed2 identical;
+hi9000-q1 6.6s identical; cargo test 15/15; battery3 ALL OK.
+On the huge Ecoli index the sequential seed order restores the
+pre-Phase-B access locality; expected to return toward the
+9m27s/3908s-CPU baseline while keeping strand/build/probe
+parallelism and all correctness fixes. To be confirmed by user
+rerun on their server (index not available locally).
+
+## ADR-050: Sequential seed locates (revert parallel seed search/locate)
+Status: accepted (2026-12-11)
+Context: After ADR-049 the huge-Ecoli run was still slow
+(16m07s wall / 9104s CPU vs 9m27s / 3908s for the pre-Phase-B
+binary): total CPU work more than doubled while sys time stayed
+negligible, ruling out I/O wait. Attribution: Phase B/C parallel
+seed search+locate (primary/SMEM/k11/retry) runs dozens of
+concurrent dependent random-access LF-walk locates over a huge
+mmap'd index; the concurrent working sets thrash page-cache/L3
+locality that the sequential seed-order access pattern enjoyed,
+and stall cycles are charged as user CPU. Local small indexes
+(fit in cache) showed no regression, which is why local A/B tests
+missed it.
+Decision: seed search+locate stages (primary, SMEM anchors, k=11,
+hi-occ retry search and locate) are sequential again (granted=0,
+workers=1 through the same indexed-map helpers, preserving merge
+order and the retry quota early-stop in the sequential branch).
+Strand parallelism, build_hit streaming parallelism, and probe-map
+parallel locates are retained (probe locates are confined to one
+SA interval's contiguous row range, preserving locality).
+Consequences: frontier workload (4000 copies x 50kb, -H6000 -p1
+-t8): 35.6s vs 47.8s pre-ADR-049 binary and 32.8s with parallel
+locates (local index fits cache, so sequential locates cost a few
+percent there), output identical full-length; mixed2 identical;
+hi9000-q1 6.6s identical; cargo test 15/15; battery3 ALL OK.
+On the huge Ecoli index the sequential seed order restores the
+pre-Phase-B access locality; expected to return toward the
+9m27s/3908s-CPU baseline while keeping strand/build/probe
+parallelism and all correctness fixes. To be confirmed by user
+rerun on their server (index not available locally).
+
+## ADR-048: Fix Phase B+C regression (counted workers, fair-share caps, work-size gates)
+Status: accepted (2026-12-11)
+Context: User reported revised sw2-sw4 slower than the previous
+version on mixed-length batches. Causes found in review: (a) the
+thread budget counted only intra-query spawns, so saturated batches
+ran up to 2*n_threads threads (batch workers + spawns) with
+scoped-thread spawn overhead at every stage of every align() call
+and parallel random-access cache thrash on the mmap index;
+(b) greedy full-budget stage acquisitions starved concurrently
+running strands; (c) strand parallelism was gated by length>=4096,
+missing short-but-expensive hi-occ queries (1680bp gene, 11.8s vs
+7.0s for the Phase-1 static split).
+Decision: batch workers now enter/exit the budget around
+compute_seq, so intra spawns draw only genuinely idle capacity --
+saturated batches execute the original sequential stages verbatim
+(no spawns, no oversubscription, Phase-A behavior); stage grants
+use fair-share caps (limit/2 workers per stage); parallel seed
+locates (primary/SMEM/k11/retry) engage only above work-size
+thresholds (256 seeds for primary/SMEM/k11 locates, 4096 seeds for
+retry searches, 256 capped seeds for retry locates, >=8 candidates
+for parallel builds; probe already gated by occ>4096), otherwise
+the original sequential loops run; strand parallelism gate lowered
+to len>=512 (permit availability governs contention).
+Consequences: mixed-batch A/B vs preBC binary (-t8): wall
+10.7s -> 9.8s, output identical (this 8-core box was already
+saturated by query parallelism; the fix removes the regression
+risk on oversubscribed/server workloads rather than adding speed
+here); single-query hi9000 -p1 -t8 back to 6.7s (Phase-1 level),
+output identical; hiocc600 identical; cargo test 15/15; battery3
+ALL OK.

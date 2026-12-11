@@ -45,6 +45,15 @@ pub struct SwOpt {
     pub k_set: bool,
     /// Seed window size for sw2-sw4 sketching (-w); -1 = derive from seed_k.
     pub seed_w: i32,
+    /// High-occurrence seed cap for sw2-sw4 retry seeding (-H);
+    /// -1 = default (8192, floored by occ_cap).
+    pub hi_occ_cap: i64,
+    /// Trim weak alignment ends to the best-scoring subsegment
+    /// (--local-trim, sw2-sw4 only); off by default.
+    pub local_trim: bool,
+    /// Top-N DP candidate cap for heuristic variants (-Q);
+    /// -1 = derive (max(64, 8*max_pos) or 250), 0 = all pool candidates.
+    pub top_n_dp: i64,
 }
 
 impl Default for SwOpt {
@@ -66,6 +75,9 @@ impl Default for SwOpt {
             zdrop: -1,
             k_set: false,
             seed_w: -1,
+            hi_occ_cap: -1,
+            local_trim: false,
+            top_n_dp: -1,
         }
     }
 }

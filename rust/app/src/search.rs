@@ -17,6 +17,9 @@ pub enum Algo {
     Sw2,
     Sw3,
     Sw4,
+    Sw2H,
+    Sw3H,
+    Sw4H,
     Hapdiv,
 }
 
@@ -82,7 +85,13 @@ struct Computed {
     seq_nt6: Vec<u8>, // nt6-converted seq retained for --gap-seq
 }
 
-fn compute_seq(opt: &MOpt, f: &Fmi, raw: &RawSeq, tid: usize) -> Computed {
+fn compute_seq(
+    opt: &MOpt,
+    f: &Fmi,
+    raw: &RawSeq,
+    tid: usize,
+    budget: &crate::minidp::ThreadBudget,
+) -> Computed {
     if log::dbg_flag() & log::DBG_QNAME != 0 {
         let mut msg = b"Q\t".to_vec();
         match &raw.name {
@@ -95,28 +104,51 @@ fn compute_seq(opt: &MOpt, f: &Fmi, raw: &RawSeq, tid: usize) -> Computed {
     let mut seq = raw.seq.clone();
     io::char2nt6(&mut seq);
     let len = raw.len as i64;
-    if matches!(opt.algo, Algo::Sw | Algo::Sw2 | Algo::Sw3 | Algo::Sw4) {
+    if matches!(opt.algo, Algo::Sw | Algo::Sw2 | Algo::Sw3 | Algo::Sw4 | Algo::Sw2H | Algo::Sw3H | Algo::Sw4H) {
+        let heuristic = matches!(opt.algo, Algo::Sw2H | Algo::Sw3H | Algo::Sw4H);
         let run_one = |opt: &MOpt, f: &Fmi, len: i32, seq: &[u8]| -> SwRst {
-            if opt.algo == Algo::Sw2 {
-                crate::minidp::align(&opt.swo, f, len, seq, opt.min_len, opt.max_pos, 0)
-            } else if opt.algo == Algo::Sw3 {
-                crate::minidp::align(&opt.swo, f, len, seq, opt.min_len, opt.max_pos, 1)
-            } else if opt.algo == Algo::Sw4 {
-                crate::minidp::align(&opt.swo, f, len, seq, opt.min_len, opt.max_pos, 2)
+            if matches!(opt.algo, Algo::Sw2 | Algo::Sw2H) {
+                crate::minidp::align(&opt.swo, f, len, seq, opt.min_len, opt.max_pos, 0, budget, heuristic)
+            } else if matches!(opt.algo, Algo::Sw3 | Algo::Sw3H) {
+                crate::minidp::align(&opt.swo, f, len, seq, opt.min_len, opt.max_pos, 1, budget, heuristic)
+            } else if matches!(opt.algo, Algo::Sw4 | Algo::Sw4H) {
+                crate::minidp::align(&opt.swo, f, len, seq, opt.min_len, opt.max_pos, 2, budget, heuristic)
             } else {
                 let mut rst = SwRst::default();
                 bwa_sw_legacy::sw(&opt.swo, f, len, seq, &mut rst);
                 rst
             }
         };
-        let rst = run_one(opt, f, raw.len, &seq);
-        let rst_rev = if opt.flag & MF_BOTH_DIR != 0 {
-            io::revcomp6(&mut seq);
-            let rr = run_one(opt, f, raw.len, &seq);
-            io::revcomp6(&mut seq);
-            Some(rr)
+        // Both-strand runs are independent align() calls: for long
+        // sequences they run concurrently when the shared thread
+        // budget grants one extra thread (each strand's align() then
+        // draws further stage workers from the same pool); otherwise
+        // the original sequential code path is preserved verbatim
+        // (including the in-place revcomp of `seq`).
+        let both_dir = opt.flag & MF_BOTH_DIR != 0;
+        let strand_granted = both_dir && raw.len >= 512 && budget.acquire(1) == 1;
+        let (rst, rst_rev) = if strand_granted {
+            let mut rev_seq = seq.clone();
+            io::revcomp6(&mut rev_seq);
+            let (fwd, rev) = std::thread::scope(|scope| {
+                let rev_handle = scope.spawn(|| run_one(opt, f, raw.len, &rev_seq));
+                let fwd = run_one(opt, f, raw.len, &seq);
+                (fwd, rev_handle.join().unwrap())
+            });
+            budget.release(1);
+            io::revcomp6(&mut seq); // match sequential post-state of `seq`
+            (fwd, Some(rev))
         } else {
-            None
+            let rst = run_one(opt, f, raw.len, &seq);
+            let rst_rev = if both_dir {
+                io::revcomp6(&mut seq);
+                let rr = run_one(opt, f, raw.len, &seq);
+                io::revcomp6(&mut seq);
+                Some(rr)
+            } else {
+                None
+            };
+            (rst, rst_rev)
         };
         Computed {
             gaps: Vec::new(),
@@ -184,29 +216,67 @@ fn compute_seq(opt: &MOpt, f: &Fmi, raw: &RawSeq, tid: usize) -> Computed {
     }
 }
 
+/// Approximate retained bytes of a Computed result (seq + hit payloads),
+/// used to bound completed-but-unwritten results in the pipeline.
+fn computed_retained_bytes(c: &Computed) -> usize {
+    let hits_bytes = |r: &SwRst| -> usize {
+        r.a.iter()
+            .map(|h| {
+                h.cs.len()
+                    + h.cigar.len() * 4
+                    + h.rseq.as_ref().map_or(0, |v| v.len())
+                    + h.pos.len() * 16
+                    + 256
+            })
+            .sum()
+    };
+    c.seq_nt6.len() + hits_bytes(&c.rst) + c.rst_rev.as_ref().map_or(0, hits_bytes)
+}
+
 fn compute_and_write_batch(opt: &MOpt, f: &Fmi, batch: &[RawSeq]) {
     let n = batch.len();
     let n_threads = opt.n_threads.max(1) as usize;
     if n_threads <= 1 || n <= 1 {
+        // Single-sequence batches still use the full intra-query budget
+        // so one long query can occupy all threads; multi-sequence
+        // batches at -t1 keep the original sequential loop verbatim
+        // (budget limit 1 grants no extra workers).
+        let budget = crate::minidp::ThreadBudget::new(n_threads);
         for sq in batch {
-            let c = compute_seq(opt, f, sq, 0);
+            budget.enter();
+            let c = compute_seq(opt, f, sq, 0, &budget);
+            budget.exit();
             write_one_seq(opt, f, sq, &c);
         }
         return;
     }
-    // Bounded ordered pipeline: workers compute in parallel, results are
-    // written strictly in input order, and at most `window` Computed
-    // values are retained at any time. (Collecting a whole batch first
-    // blows up RAM when each result carries many hit positions, e.g.
-    // repetitive references: ~350KB/query measured.)
-    let window = 2 * n_threads;
+    // Shared intra-query thread budget (ADR-047): query workers are
+    // the pool threads; parallel stages inside align()/strand runs
+    // draw extra workers from this budget only when grants remain, so
+    // a long query in the tail can borrow idle capacity while busy
+    // periods degrade gracefully to sequential stages.
+    let budget = crate::minidp::ThreadBudget::new(n_threads);
+    // Bounded ordered pipeline with length-aware scheduling (ADR-046):
+    // workers claim sequences longest-first (length is known upfront
+    // and dominates per-query cost), results are written strictly in
+    // input order, and claiming stalls only when completed-but-
+    // unwritten results exceed a retained-bytes cap -- a long head
+    // sequence still computing no longer blocks short ones behind it
+    // (the previous fixed 2*n_threads sequence window did, leaving
+    // most threads idle on mixed-length batches). The head sequence
+    // itself always bypasses the gate, guaranteeing progress.
+    const WINDOW_BYTES: usize = 256 << 20;
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| batch[b].len.cmp(&batch[a].len).then(a.cmp(&b)));
     struct PipeState {
-        done: std::collections::HashMap<usize, Computed>,
+        done: std::collections::HashMap<usize, (usize, Computed)>,
+        done_bytes: usize,
         next_write: usize,
     }
     let counter = AtomicUsize::new(0);
     let state = std::sync::Mutex::new(PipeState {
         done: std::collections::HashMap::new(),
+        done_bytes: 0,
         next_write: 0,
     });
     let cvar = std::sync::Condvar::new();
@@ -215,22 +285,30 @@ fn compute_and_write_batch(opt: &MOpt, f: &Fmi, batch: &[RawSeq]) {
             let counter = &counter;
             let state = &state;
             let cvar = &cvar;
+            let order = &order;
+            let budget = &budget;
             scope.spawn(move || loop {
-                let idx = counter.fetch_add(1, Ordering::Relaxed);
-                if idx >= n {
+                let oi = counter.fetch_add(1, Ordering::Relaxed);
+                if oi >= n {
                     break;
                 }
+                let idx = order[oi];
                 {
                     let mut st = state.lock().unwrap();
-                    while idx >= st.next_write + window {
+                    while idx != st.next_write && st.done_bytes >= WINDOW_BYTES {
                         st = cvar.wait(st).unwrap();
                     }
                 }
-                let c = compute_seq(opt, f, &batch[idx], tid);
+                budget.enter();
+                let c = compute_seq(opt, f, &batch[idx], tid, &budget);
+                budget.exit();
+                let cb = computed_retained_bytes(&c);
                 let mut st = state.lock().unwrap();
-                st.done.insert(idx, c);
+                st.done_bytes += cb;
+                st.done.insert(idx, (cb, c));
                 let mut nw = st.next_write;
-                while let Some(c) = st.done.remove(&nw) {
+                while let Some((cb, c)) = st.done.remove(&nw) {
+                    st.done_bytes = st.done_bytes.saturating_sub(cb);
                     write_one_seq(opt, f, &batch[nw], &c);
                     nw += 1;
                     st.next_write = nw;
@@ -503,11 +581,11 @@ fn write_sam(out: &mut Vec<u8>, f: &Fmi, s: &RawSeq, c: &Computed) {
 
 fn write_one_seq(opt: &MOpt, f: &Fmi, s: &RawSeq, c: &Computed) {
     let mut out: Vec<u8> = Vec::new();
-    if (opt.flag & MF_SAM != 0) && matches!(opt.algo, Algo::Sw | Algo::Sw2 | Algo::Sw3 | Algo::Sw4)
+    if (opt.flag & MF_SAM != 0) && matches!(opt.algo, Algo::Sw | Algo::Sw2 | Algo::Sw3 | Algo::Sw4 | Algo::Sw2H | Algo::Sw3H | Algo::Sw4H)
     {
         write_sam(&mut out, f, s, c);
         log::out_write(&out);
-    } else if matches!(opt.algo, Algo::Sw | Algo::Sw2 | Algo::Sw3 | Algo::Sw4)
+    } else if matches!(opt.algo, Algo::Sw | Algo::Sw2 | Algo::Sw3 | Algo::Sw4 | Algo::Sw2H | Algo::Sw3H | Algo::Sw4H)
         && (opt.flag & MF_WRITE_ALL != 0)
     {
         write_all_hits(&mut out, s, &c.rst, b'+', opt.max_all_out);
@@ -515,7 +593,7 @@ fn write_one_seq(opt: &MOpt, f: &Fmi, s: &RawSeq, c: &Computed) {
             write_all_hits(&mut out, s, rr, b'-', opt.max_all_out);
         }
         log::out_write(&out);
-    } else if matches!(opt.algo, Algo::Sw | Algo::Sw2 | Algo::Sw3 | Algo::Sw4) {
+    } else if matches!(opt.algo, Algo::Sw | Algo::Sw2 | Algo::Sw3 | Algo::Sw4 | Algo::Sw2H | Algo::Sw3H | Algo::Sw4H) {
         if c.rst.n > 0 {
             for h in &c.rst.a {
                 out.clear();
@@ -676,6 +754,21 @@ const LONG_OPTS: &[LongOpt] = &[
         val: 308,
     },
     LongOpt {
+        name: "hi-occ-cap",
+        has_arg: KO_REQUIRED_ARGUMENT,
+        val: 309,
+    },
+    LongOpt {
+        name: "local-trim",
+        has_arg: KO_NO_ARGUMENT,
+        val: 310,
+    },
+    LongOpt {
+        name: "dp-topn",
+        has_arg: KO_REQUIRED_ARGUMENT,
+        val: 311,
+    },
+    LongOpt {
         name: "no-kalloc",
         has_arg: KO_NO_ARGUMENT,
         val: 501,
@@ -712,7 +805,7 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
     loop {
         let c = o.next(
             argv,
-            b"Ll:c:t:K:MdN:A:B:O:E:C:m:k:uj:ey:a:w:z:p:bg:",
+            b"Ll:c:t:K:MdN:A:B:O:E:C:m:k:uj:ey:a:w:z:p:H:Q:bg:",
             Some(LONG_OPTS),
         );
         if c < 0 {
@@ -730,6 +823,8 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
                 opt.swo.seed_w = opt.hapdiv_w;
             }
             b'z' => opt.swo.zdrop = log::c_atoi(o.arg_bytes()),
+            b'H' => opt.swo.hi_occ_cap = log::c_atol(o.arg_bytes()),
+            b'Q' => opt.swo.top_n_dp = log::c_atol(o.arg_bytes()),
             b'd' => {
                 opt.algo = Algo::Sw;
                 load_flag |= 0x2 | 0x4;
@@ -795,6 +890,9 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
                 }
                 307 => opt.flag |= MF_GAP_SEQ,
                 308 => opt.flag |= MF_SAM,
+                309 => opt.swo.hi_occ_cap = log::c_atol(o.arg_bytes()),
+                310 => opt.swo.local_trim = true,
+                311 => opt.swo.top_n_dp = log::c_atol(o.arg_bytes()),
                 501 => opt.flag |= MF_NO_KALLOC,
                 502 => log::dbg_set(log::DBG_DAWG),
                 503 => log::dbg_set(log::DBG_SW),
@@ -831,15 +929,48 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
         if !no_ssa {
             load_flag |= 0x2 | 0x4;
         }
+    } else if argv0 == b"sw2_h" {
+        opt.algo = Algo::Sw2H;
+        if !no_ssa {
+            load_flag |= 0x2 | 0x4;
+        }
+    } else if argv0 == b"sw3_h" {
+        opt.algo = Algo::Sw3H;
+        if !no_ssa {
+            load_flag |= 0x2 | 0x4;
+        }
+    } else if argv0 == b"sw4_h" {
+        opt.algo = Algo::Sw4H;
+        if !no_ssa {
+            load_flag |= 0x2 | 0x4;
+        }
     } else if argv0 == b"hapdiv" {
         opt.algo = Algo::Hapdiv;
         opt.swo.end_len = 1;
     } else if argv0 == b"mem" && opt.max_pos > 0 {
         load_flag |= 0x2 | 0x4;
     }
-    if opt.swo.zdrop >= 0 && !matches!(opt.algo, Algo::Sw2 | Algo::Sw3 | Algo::Sw4) {
+    if opt.swo.zdrop >= 0 && !matches!(opt.algo, Algo::Sw2 | Algo::Sw3 | Algo::Sw4 | Algo::Sw2H | Algo::Sw3H | Algo::Sw4H) {
         // -z is only implemented for the seed-chain aligners; legacy sw/mem
         // keep C behaviour (unknown option).
+        log::elog(b"ERROR: unknown option\n");
+        return 1;
+    }
+    if opt.swo.hi_occ_cap >= 0 && !matches!(opt.algo, Algo::Sw2 | Algo::Sw3 | Algo::Sw4 | Algo::Sw2H | Algo::Sw3H | Algo::Sw4H) {
+        // -H is only implemented for the seed-chain aligners; legacy sw/mem
+        // keep C behaviour (unknown option).
+        log::elog(b"ERROR: unknown option\n");
+        return 1;
+    }
+    if opt.swo.local_trim && !matches!(opt.algo, Algo::Sw2 | Algo::Sw3 | Algo::Sw4 | Algo::Sw2H | Algo::Sw3H | Algo::Sw4H) {
+        // --local-trim is only implemented for the seed-chain aligners;
+        // legacy sw/mem keep C behaviour (unknown option).
+        log::elog(b"ERROR: unknown option\n");
+        return 1;
+    }
+    if opt.swo.top_n_dp >= 0 && !matches!(opt.algo, Algo::Sw2H | Algo::Sw3H | Algo::Sw4H) {
+        // -Q/--dp-topn is only implemented for the heuristic variants;
+        // other commands keep C behaviour (unknown option).
         log::elog(b"ERROR: unknown option\n");
         return 1;
     }
@@ -952,7 +1083,7 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
             );
             log::elog(b"  --no-ssa    ignore the sampled suffix array\n");
         }
-        if matches!(argv0.as_slice(), b"sw2" | b"sw3" | b"sw4") {
+        if matches!(argv0.as_slice(), b"sw2" | b"sw3" | b"sw4" | b"sw2_h" | b"sw3_h" | b"sw4_h") {
             let (algo_name, dp_desc) = match argv0.as_slice() {
                 b"sw2" => (
                     "sw2: seed-chain-align with KSW2 DP (minimap2-style)",
@@ -961,6 +1092,18 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
                 b"sw3" => (
                     "sw3: seed-chain-align with WFA DP",
                     "wavefront gap-affine DP between chained anchors",
+                ),
+                b"sw2_h" => (
+                    "sw2_h: heuristic sw2 (ungapped X-drop HSP ranking, DP top-N only)",
+                    "banded 2-piece affine-gap DP between chained anchors",
+                ),
+                b"sw3_h" => (
+                    "sw3_h: heuristic sw3 (ungapped X-drop HSP ranking, DP top-N only)",
+                    "wavefront gap-affine DP between chained anchors",
+                ),
+                b"sw4_h" => (
+                    "sw4_h: heuristic sw4 (ungapped X-drop HSP ranking, DP top-N only)",
+                    "diagonal-vectorized wavefront DP between chained anchors",
                 ),
                 _ => (
                     "sw4: seed-chain-align with WFA2 DP (AVX2-vectorized)",
@@ -1034,7 +1177,37 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
                 };
                 log::elog(format!("  -w INT      seed window size [{ew}]\n").as_bytes());
             }
-            log::elog(b"  -p INT      seed occurrence cap (max positions per seed)\n");
+            log::elog(b"  -p INT      output up to INT hits (seed occurrence cap floor 256)\n");
+            {
+                let base = if opt.max_pos > 0 {
+                    (opt.max_pos as i64).max(256)
+                } else {
+                    256
+                };
+                let eh = if opt.swo.hi_occ_cap >= 0 {
+                    base.max(opt.swo.hi_occ_cap)
+                } else {
+                    base.max(8192)
+                };
+                log::elog(
+                    format!(
+                        "  -H INT      high-occurrence seed cap for retry seeding [{eh}]\n"
+                    )
+                    .as_bytes(),
+                );
+                let eq = if opt.swo.top_n_dp > 0 {
+                    opt.swo.top_n_dp.to_string()
+                } else if opt.swo.top_n_dp == 0 {
+                    "all".to_string()
+                } else if opt.max_pos > 0 {
+                    ((opt.max_pos as i64) * 8).max(64).to_string()
+                } else {
+                    "250".to_string()
+                };
+                log::elog(
+                    format!("  -Q INT      heuristic DP top-N candidates [{eq}]\n").as_bytes(),
+                );
+            }
             log::elog(b"  -b          align both strands\n");
             log::elog(b"  -u          write unmapped queries to PAF\n");
             log::elog(b"  --seq       write reference sequence to the rs tag\n");
@@ -1049,6 +1222,7 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
                     format!("  -z INT      Z-drop score for end extension [{zd}]\n").as_bytes(),
                 );
             }
+            log::elog(b"  --local-trim trim weak alignment ends to best-scoring subsegment [off]\n");
             log::elog(
                 b"  --sam       output SAM (with @HD/@SQ header; requires .len.gz sidecar)\n",
             );
@@ -1084,7 +1258,7 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
         }
         return 1;
     }
-    if (opt.flag & MF_SAM != 0) && matches!(opt.algo, Algo::Sw | Algo::Sw2 | Algo::Sw3 | Algo::Sw4)
+    if (opt.flag & MF_SAM != 0) && matches!(opt.algo, Algo::Sw | Algo::Sw2 | Algo::Sw3 | Algo::Sw4 | Algo::Sw2H | Algo::Sw3H | Algo::Sw4H)
     {
         match fmi.sid.as_ref() {
             Some(sidtab) => {
@@ -1125,10 +1299,11 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
         };
         loop {
             // One outer batch (<= batch_size bases). Batches are processed
-            // in bounded sub-batches (<=1024 seqs / 1M bases) so retained
-            // seqs and per-hit position vectors stay bounded even against
-            // huge many-sequence references; output order and the single
-            // aggregate "processed N sequences" log are unchanged.
+            // in bounded sub-batches (<=65536 seqs / 64M bases) so retained
+            // seqs stay bounded even against huge many-sequence
+            // references; per-hit results are bounded separately by the
+            // pipeline's retained-bytes window. Output order and the
+            // single aggregate "processed N sequences" log are unchanged.
             let mut n_batch: i64 = 0;
             let mut tot_outer: i64 = 0;
             loop {
@@ -1144,7 +1319,7 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
                         len,
                     });
                     global_id += 1;
-                    if tot >= 4_000_000 || batch.len() >= 4096 || tot_outer + tot >= opt.batch_size
+                    if tot >= 64_000_000 || batch.len() >= 65536 || tot_outer + tot >= opt.batch_size
                     {
                         break;
                     }
@@ -1193,7 +1368,7 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
             }
         }
     }
-    if matches!(opt.algo, Algo::Sw2 | Algo::Sw3 | Algo::Sw4) && crate::minidp::prof_on() {
+    if matches!(opt.algo, Algo::Sw2 | Algo::Sw3 | Algo::Sw4 | Algo::Sw2H | Algo::Sw3H | Algo::Sw4H) && crate::minidp::prof_on() {
         crate::minidp::print_profile();
     }
     0
