@@ -1800,7 +1800,7 @@ pub fn align(
         } else {
             cand.len().min(250)
         };
-        if n_dp < cand.len() {
+        if n_dp < cand.len() || opt.hsp_threshold >= 0 {
             let granted_h = if cand.len() >= 8 {
                 budget.fair_extra()
             } else {
@@ -1816,6 +1816,13 @@ pub fn align(
                 .map(|(ci, &hs)| (ci, cand[ci].0, hs))
                 .collect();
             ranked.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
+            if opt.hsp_threshold >= 0 {
+                // BLAST-style HSP cutoff: never DP a candidate whose
+                // ungapped HSP score is below the threshold (ADR-055).
+                // Unset (-1) skips this filter, preserving the prior
+                // heuristic behavior exactly.
+                ranked.retain(|&(_, _, hs)| hs as i64 >= opt.hsp_threshold);
+            }
             ranked.truncate(n_dp);
             let old_cand = std::mem::take(&mut cand);
             cand = ranked.iter().map(|&(ci, _, _)| old_cand[ci].clone()).collect();

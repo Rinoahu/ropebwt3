@@ -769,6 +769,11 @@ const LONG_OPTS: &[LongOpt] = &[
         val: 311,
     },
     LongOpt {
+        name: "hsp-threshold",
+        has_arg: KO_REQUIRED_ARGUMENT,
+        val: 312,
+    },
+    LongOpt {
         name: "no-kalloc",
         has_arg: KO_NO_ARGUMENT,
         val: 501,
@@ -805,7 +810,7 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
     loop {
         let c = o.next(
             argv,
-            b"Ll:c:t:K:MdN:A:B:O:E:C:m:k:uj:ey:a:w:z:p:H:Q:bg:",
+            b"Ll:c:t:K:MdN:A:B:O:E:C:m:k:uj:ey:a:w:z:p:H:Q:T:bg:",
             Some(LONG_OPTS),
         );
         if c < 0 {
@@ -825,6 +830,7 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
             b'z' => opt.swo.zdrop = log::c_atoi(o.arg_bytes()),
             b'H' => opt.swo.hi_occ_cap = log::c_atol(o.arg_bytes()),
             b'Q' => opt.swo.top_n_dp = log::c_atol(o.arg_bytes()),
+            b'T' => opt.swo.hsp_threshold = log::c_atol(o.arg_bytes()),
             b'd' => {
                 opt.algo = Algo::Sw;
                 load_flag |= 0x2 | 0x4;
@@ -893,6 +899,7 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
                 309 => opt.swo.hi_occ_cap = log::c_atol(o.arg_bytes()),
                 310 => opt.swo.local_trim = true,
                 311 => opt.swo.top_n_dp = log::c_atol(o.arg_bytes()),
+                312 => opt.swo.hsp_threshold = log::c_atol(o.arg_bytes()),
                 501 => opt.flag |= MF_NO_KALLOC,
                 502 => log::dbg_set(log::DBG_DAWG),
                 503 => log::dbg_set(log::DBG_SW),
@@ -971,6 +978,12 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
     if opt.swo.top_n_dp >= 0 && !matches!(opt.algo, Algo::Sw2H | Algo::Sw3H | Algo::Sw4H) {
         // -Q/--dp-topn is only implemented for the heuristic variants;
         // other commands keep C behaviour (unknown option).
+        log::elog(b"ERROR: unknown option\n");
+        return 1;
+    }
+    if opt.swo.hsp_threshold >= 0 && !matches!(opt.algo, Algo::Sw2H | Algo::Sw3H | Algo::Sw4H) {
+        // -T/--hsp-threshold is only implemented for the heuristic
+        // variants; other commands keep C behaviour (unknown option).
         log::elog(b"ERROR: unknown option\n");
         return 1;
     }
@@ -1206,6 +1219,15 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
                 };
                 log::elog(
                     format!("  -Q INT      heuristic DP top-N candidates [{eq}]\n").as_bytes(),
+                );
+                let et = if opt.swo.hsp_threshold >= 0 {
+                    opt.swo.hsp_threshold.to_string()
+                } else {
+                    "off".to_string()
+                };
+                log::elog(
+                    format!("  -T INT      min HSP score to trigger DP (heuristic only) [{et}]\n")
+                        .as_bytes(),
                 );
             }
             log::elog(b"  -b          align both strands\n");

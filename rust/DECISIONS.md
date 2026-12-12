@@ -1004,3 +1004,25 @@ risk on oversubscribed/server workloads rather than adding speed
 here); single-query hi9000 -p1 -t8 back to 6.7s (Phase-1 level),
 output identical; hiocc600 identical; cargo test 15/15; battery3
 ALL OK.
+
+## ADR-055: BLAST-style HSP cutoff for heuristic variants (-T/--hsp-threshold)
+Status: accepted (2026-12-11)
+Context: BLAST triggers gapped extension only for ungapped HSPs
+whose score exceeds a cutoff S (distinct from the word-neighborhood
+threshold T and the final E-value filter). sw2_h-sw4_h ranked by
+HSP score but had no minimum-score gate. User requested the same
+strategy in _h commands only, with the pre-existing heuristic
+behavior preserved when unset for rollback.
+Decision: new `-T INT` / `--hsp-threshold INT` (SwOpt.hsp_threshold,
+i64, -1 = unset), _h variants only (unknown-option error elsewhere
+like -z/-H/-Q). When set (>=0), the heuristic stage always runs
+the ungapped X-drop prescore (even if the pool fits within N) and
+retains only candidates with hsp_score >= threshold before the
+top-N truncation; unset preserves ADR-053 behavior exactly.
+Consequences: hiocc600 (chain-span HSP scores ~2-3k at default
+scoring): -T2000 output identical to default heuristic (500
+lines), -T3000 filters all candidates (0 lines, no DP), -T2000
+-Q0 identical to sw2 (1200 lines); sw2 with -T rejected (no
+output); cargo test 15/15; battery3 ALL OK. Threshold units are
+the active scoring scheme's (default match2/mis4: exact 1680bp
+chain span prescores ~2.2-3k, flanks excluded).

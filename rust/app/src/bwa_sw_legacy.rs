@@ -54,6 +54,9 @@ pub struct SwOpt {
     /// Top-N DP candidate cap for heuristic variants (-Q);
     /// -1 = derive (max(64, 8*max_pos) or 250), 0 = all pool candidates.
     pub top_n_dp: i64,
+    /// Minimum ungapped X-drop HSP score required to trigger DP in
+    /// heuristic variants (-T); -1 = no threshold (legacy behavior).
+    pub hsp_threshold: i64,
 }
 
 impl Default for SwOpt {
@@ -78,6 +81,7 @@ impl Default for SwOpt {
             hi_occ_cap: -1,
             local_trim: false,
             top_n_dp: -1,
+            hsp_threshold: -1,
         }
     }
 }
