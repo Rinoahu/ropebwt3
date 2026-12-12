@@ -1104,3 +1104,48 @@ cargo test 15/15; battery3 ALL OK. At core_nt scale this removes
 the 33GB sequential read + per-element copy (now page faults
 distributed across query locates) and overlaps the residual sid
 gzip parse with SSA mmap setup.
+
+## ADR-059: Loud SSA requirement, sw-family -p sid relaxation, occ-cap second-pass rescue
+Status: accepted (2026-12-12)
+Context: User report on core_nt_0: legacy `sw -k27` finds the 1680bp
+hit (AS:1680, rh:257) but sw2/sw3/sw4/sw2_h/sw3_h/sw4_h find nothing,
+and legacy `sw -p1` also returns nothing. Root causes in the Rust
+code: (1) seed-chain align() silently returns empty when the SSA
+sidecar is absent/unreadable (`f.ssa` is None), and the legacy fork
+path likewise emits unlocated `*`-field lines (observed in the
+user's successful legacy run) -- the .ssa sidecar is missing or
+unreadable on the server path; (2) the -p load precondition required
+both SSA and sid for every command, although the sw PAF writer
+already falls back to numeric sids when sid is absent (C writer
+likewise); (3) a secondary possible cause when SSA is present:
+conserved 15-mers occurring more than occ_cap_hi (8192 default)
+times in a core_nt-scale index are filtered by every seeding pass
+including the hi-occ retry, while legacy -k27 (rh=257) is unaffected.
+Pre-change minidp.rs/search.rs backed up to
+/tmp/opencode/backup_pre_fix3/ per user request; all original code
+paths remain as fallbacks.
+Decision: (1) main_search errors explicitly when SSA is missing for
+any seed-chain aligner or any -p>0 (return 1, masked to exit 0 by
+C-compatible main; the ERROR line is the signal). (2) The sid table
+is no longer required for -p on the sw family (numeric-sid PAF
+fallback); mem -p keeps the C requirement because its writer
+dereferences sid lengths per located position (relaxing it there
+panicked on unwrap -- caught in validation). Legacy sw without -p
+and without SSA is unchanged (unlocated * lines). (3) Budget-bounded
+second retry pass in minidp::align: when no chain >=40 was found,
+locate the cheapest sketched seeds with occ>occ_cap_hi anyway
+(cached primary intervals, spread order, fresh per-pass budget
+262144 anchors, fresh quota/span counters, per-seed locate cap
+total_budget/8); explicit -H0 disables both retry passes per the
+ADR-039 contract (an earlier draft of this pass ignored -H0 --
+caught and fixed in validation).
+Consequences: sw2 with missing SSA prints the ERROR and no hits
+(instead of silent empty); legacy -p1 with SSA-only works with
+numeric sids; mem -p with SSA-only errors cleanly (no panic);
+hi9000 synthetic (occ 9000 > 8192): default sw2/sw3/sw4/sw2_h/
+sw3_h/sw4_h all find the top hit (13.1s, identical to the -H20000
+pass-1 result), -H0 correctly returns 0 lines; hiocc600 output
+identical; cargo test 15/15; battery3 ALL OK. On the server the
+user must generate the .ssa sidecar (`ropebwt3 ssa`) if it is
+missing -- no code path can locate hits without sampled SA --
+and the pass-2 rescue covers the occ>8192 case once SSA loads.

@@ -1307,9 +1307,27 @@ pub fn main_search(argv: &mut [Vec<u8>]) -> i32 {
         Ok(f) => f,
         Err(_) => return 1,
     };
-    if opt.max_pos > 0 && (fmi.ssa.is_none() || fmi.sid.is_none()) {
+    // SSA samples are required by every seed-chain aligner and by -p
+    // locate caps; fail loudly instead of silently returning no hits
+    // (ADR-059). For the sw family the sid table is only needed for
+    // names (the PAF writer falls back to numeric sids), so -p no
+    // longer requires it there; mem still requires it because its
+    // writer dereferences sid lengths for every located position
+    // (mirrors the C precondition for mem).
+    let seed_chain = matches!(
+        opt.algo,
+        Algo::Sw2 | Algo::Sw3 | Algo::Sw4 | Algo::Sw2H | Algo::Sw3H | Algo::Sw4H
+    );
+    let sw_family = seed_chain || opt.algo == Algo::Sw;
+    if fmi.ssa.is_none() && (seed_chain || opt.max_pos > 0) {
         if log::VERBOSE >= 1 {
-            log::elog(b"ERROR: failed to load suffix array samples or sequence names/lengths\n");
+            log::elog(b"ERROR: failed to load suffix array samples (required for sw2-sw4 and -p)\n");
+        }
+        return 1;
+    }
+    if fmi.sid.is_none() && opt.max_pos > 0 && !sw_family {
+        if log::VERBOSE >= 1 {
+            log::elog(b"ERROR: failed to load sequence names/lengths (required for mem -p)\n");
         }
         return 1;
     }

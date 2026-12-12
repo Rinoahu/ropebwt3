@@ -639,6 +639,31 @@ where
         .collect()
 }
 
+/// Order seed candidates by occurrence ascending (cheapest first),
+/// then spread equal-cost seeds across the query (bit-reversed index
+/// order) so early locates cover the full span even when occurrence
+/// counts tie (exact-copy databases).
+fn spread_order(level: &mut Vec<(i64, usize, i64, i64)>) {
+    level.sort_unstable_by_key(|&(occ, p, _, _)| (occ, p));
+    if level.len() > 1 {
+        let bits = 64 - (level.len() as u64).leading_zeros();
+        let revbits = |mut x: u64| -> u64 {
+            let mut r = 0u64;
+            for _ in 0..bits {
+                r = (r << 1) | (x & 1);
+                x >>= 1;
+            }
+            r
+        };
+        let mut order: Vec<usize> = (0..level.len()).collect();
+        order.sort_unstable_by_key(|&i| (revbits(i as u64), i));
+        let sorted = level.clone();
+        for (dst, &src) in order.iter().enumerate() {
+            level[dst] = sorted[src];
+        }
+    }
+}
+
 /// Ungapped X-drop HSP prescore for a candidate chain (BLAST-style
 /// heuristic stage, sw2_h/sw3_h/sw4_h only): scan the chain span
 /// ungapped along its diagonal(s) segment by segment, scoring
@@ -1080,27 +1105,7 @@ pub fn align(
             budget.release(granted_s);
             let mut level: Vec<(i64, usize, i64, i64)> =
                 searched.into_iter().flatten().collect();
-            level.sort_unstable_by_key(|&(occ, p, _, _)| (occ, p));
-            // Spread equal-cost seeds across the query (bit-reversed
-            // index order) so early locates cover the full span even
-            // when occurrence counts tie (exact-copy databases).
-            if level.len() > 1 {
-                let bits = 64 - (level.len() as u64).leading_zeros();
-                let revbits = |mut x: u64| -> u64 {
-                    let mut r = 0u64;
-                    for _ in 0..bits {
-                        r = (r << 1) | (x & 1);
-                        x >>= 1;
-                    }
-                    r
-                };
-                let mut order: Vec<usize> = (0..level.len()).collect();
-                order.sort_unstable_by_key(|&i| (revbits(i as u64), i));
-                let sorted = level.clone();
-                for (dst, &src) in order.iter().enumerate() {
-                    level[dst] = sorted[src];
-                }
-            }
+            spread_order(&mut level);
             // Precompute per-seed locate caps in level order
             // (deterministic budget allocation), locate in parallel,
             // then merge in level order applying the quota/coverage
@@ -1200,6 +1205,79 @@ pub fn align(
             if chain_better(sc, &chain, best.0, &best.1, len) {
                 best = (sc, chain);
                 hi_occ_mode = true;
+            }
+        }
+        if best.0 < 40 && opt.hi_occ_cap != 0 {
+            // Second pass (ADR-059): every sketched seed may exceed
+            // occ_cap_hi (e.g. conserved 15-mers occurring >8192 times
+            // in core_nt-scale indexes), leaving pass 1 with no
+            // anchors. Locate the cheapest such seeds anyway (cached
+            // primary intervals), bounded by a fresh per-pass budget
+            // of total_budget anchors, until the sid quota + coverage
+            // span is met. An explicit -H0 disables both retry passes
+            // (ADR-039 contract). Quota/span are tracked fresh for
+            // this pass so scattered pass-1 anchors cannot trigger
+            // an early stop after a single seed. Per-seed locates are
+            // capped at total_budget/8 so one huge-occurrence seed
+            // cannot exhaust the budget at a single query position.
+            let mut level2: Vec<(i64, usize, i64, i64)> = Vec::new();
+            for (si, &(p, _key)) in sketched.iter().enumerate() {
+                let Some((kk, ll)) = interval_cache[si] else {
+                    continue;
+                };
+                let occ = ll - kk;
+                if occ > occ_cap_hi {
+                    level2.push((occ, p, kk, ll));
+                }
+            }
+            if !level2.is_empty() {
+                spread_order(&mut level2);
+                let mut anchors_hi2: Vec<Anchor> = Vec::new();
+                let mut sid_counts2: std::collections::HashMap<i64, usize> =
+                    std::collections::HashMap::new();
+                let mut quota_sids2: usize = 0;
+                let (mut span2_lo, mut span2_hi) = (i64::MAX, i64::MIN);
+                let per_seed_cap: i64 = (total_budget / 8).max(4096) as i64;
+                let mut remaining2 = total_budget;
+                for &(occ, p, kk, ll) in &level2 {
+                    if remaining2 == 0 {
+                        break;
+                    }
+                    let cap_i = occ.min(per_seed_cap).min(remaining2 as i64);
+                    for (pos, row) in ssa::locate_rows(f, sa, kk, ll, cap_i) {
+                        let c = sid_counts2.entry(pos.sid).or_insert(0);
+                        *c += 1;
+                        if *c == need_per_sid {
+                            quota_sids2 += 1;
+                        }
+                        span2_lo = span2_lo.min(p as i64);
+                        span2_hi = span2_hi.max(p as i64 + seed_k as i64);
+                        anchors_hi2.push(Anchor {
+                            sid: pos.sid,
+                            spos: pos.pos,
+                            qstart: p as i32,
+                            qend: (p + seed_k) as i32,
+                            lo: kk,
+                            hi: ll,
+                            row,
+                        });
+                    }
+                    remaining2 -= cap_i as usize;
+                    if quota_sids2 >= need_sids
+                        && span2_hi != i64::MIN
+                        && (span2_hi - span2_lo) as f64 >= 0.9 * len as f64
+                    {
+                        break;
+                    }
+                }
+                if !anchors_hi2.is_empty() {
+                    anchors.extend(anchors_hi2);
+                    let (sc, chain) = best_chain_overall(&anchors);
+                    if chain_better(sc, &chain, best.0, &best.1, len) {
+                        best = (sc, chain);
+                        hi_occ_mode = true;
+                    }
+                }
             }
         }
     }
