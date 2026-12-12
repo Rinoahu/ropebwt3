@@ -1078,3 +1078,29 @@ Consequences: deadlock repro (300bp head + 60x10kb longs, --seq
 138s with all 61000 lines including the head sequence. Mixed2
 and hiocc600 outputs identical; cargo test 15/15; battery3 ALL OK
 on rerun (recurring transient build -n2 flake).
+
+## ADR-058: mmap-backed SSA + parallel SSA/sid loading (legacy owned paths retained)
+Status: accepted (2026-12-11)
+Context: With -M the BWT loads instantly (mmap), but the SSA sidecar
+was still loaded single-threaded by reading the whole file and
+copying it element-by-element into Vec<u64>s, and the .len.gz sid
+parse then ran sequentially after it -- minutes of single-thread
+load on huge indexes while only 1 core was busy. Pre-change source
+files backed up to /tmp/opencode/backup_pre_ssammap/ per user
+request; owned restore paths remain as fallbacks.
+Decision: SsaArr enum (Owned(Vec<u64>) | Mapped(Arc<Mmap>, offset,
+len)) with get/set accessors; Ssa::restore_mmap_file parses only
+the 28-byte header and slices the mapping (fallback: existing
+restore_file owned path, also used for stdin). load_all loads SSA
+and sid sidecars concurrently on scoped threads when both are
+requested and present (mmap SSA on the main thread, sid_read on a
+spawned thread); the original sequential blocks are preserved
+verbatim for all other flag/file combinations. Validation, error
+logs, and loaded-log lines are unchanged.
+Consequences: load logs on hiocc now show BWT/SSA/names all at
+0.009s (SSA mmap is O(1)); sw2 and legacy sw outputs byte-identical
+(1200 lines), mem -p smoke passes, SSA dump roundtrip byte-identical;
+cargo test 15/15; battery3 ALL OK. At core_nt scale this removes
+the 33GB sequential read + per-element copy (now page faults
+distributed across query locates) and overlaps the residual sid
+gzip parse with SSA mmap setup.

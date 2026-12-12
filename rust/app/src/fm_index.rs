@@ -316,7 +316,80 @@ impl Fmi {
         if log::VERBOSE >= 3 {
             log::mlog("rb3_fmi_load_all", b"loaded the BWT");
         }
-        if load_flag & LOAD_SSA != 0 {
+        // Load SSA + sid sidecars concurrently when both are requested
+        // and present (independent files); the original sequential
+        // blocks below are preserved verbatim as the fallback path.
+        let mut parallel_done = false;
+        {
+            let ssa_buf = {
+                let mut b = path.to_vec();
+                b.extend_from_slice(b".ssa");
+                b
+            };
+            let sid_buf = {
+                let mut b = path.to_vec();
+                b.extend_from_slice(b".len.gz");
+                b
+            };
+            if load_flag & LOAD_SSA != 0
+                && load_flag & LOAD_SID != 0
+                && file_readable(&ssa_buf)
+                && file_readable(&sid_buf)
+            {
+                parallel_done = true;
+                let (ssa_r, sid_r) = std::thread::scope(|scope| {
+                    let sid_h =
+                        scope.spawn(|| crate::io::sid_read(&sid_buf));
+                    let ssa_r = Ssa::restore_mmap_or_file(&ssa_buf);
+                    (ssa_r, sid_h.join().unwrap())
+                });
+                match ssa_r {
+                    None => {
+                        if log::VERBOSE >= 1 {
+                            let mut msg = b"ERROR: failed to load sampled suffix array from file \"".to_vec();
+                            msg.extend_from_slice(&ssa_buf);
+                            msg.extend_from_slice(b"\"\n");
+                            log::elog(&msg);
+                        }
+                    }
+                    Some(sa) => {
+                        if sa.m != f.acc[1] {
+                            if log::VERBOSE >= 1 {
+                                log::elog(b"ERROR: number of sequences do not match between BWT and sampled suffix array\n");
+                            }
+                        } else {
+                            f.ssa = Some(Box::new(sa));
+                        }
+                    }
+                }
+                if log::VERBOSE >= 3 {
+                    log::mlog("rb3_fmi_load_all", b"loaded the sampled suffix array");
+                }
+                match sid_r {
+                    None => {
+                        if log::VERBOSE >= 1 {
+                            let mut msg = b"ERROR: failed to load sequence names and lengths from file \"".to_vec();
+                            msg.extend_from_slice(&sid_buf);
+                            msg.extend_from_slice(b"\"\n");
+                            log::elog(&msg);
+                        }
+                    }
+                    Some(sid) => {
+                        if sid.n_seq * 2 != f.acc[1] {
+                            if log::VERBOSE >= 1 {
+                                log::elog(b"ERROR: number of sequences do not match between BWT and the sequence list\n");
+                            }
+                        } else {
+                            f.sid = Some(sid);
+                        }
+                    }
+                }
+                if log::VERBOSE >= 3 {
+                    log::mlog("rb3_fmi_load_all", b"loaded the sequence names and lengths");
+                }
+            }
+        }
+        if !parallel_done && load_flag & LOAD_SSA != 0 {
             let mut buf = path.to_vec();
             buf.extend_from_slice(b".ssa");
             if file_readable(&buf) {
@@ -345,7 +418,7 @@ impl Fmi {
                 }
             }
         }
-        if load_flag & LOAD_SSA != 0 && load_flag & LOAD_SID != 0 {
+        if !parallel_done && load_flag & LOAD_SSA != 0 && load_flag & LOAD_SID != 0 {
             let mut buf = path.to_vec();
             buf.extend_from_slice(b".len.gz");
             if file_readable(&buf) {

@@ -10,8 +10,42 @@ pub struct Ssa {
     pub ms: i32,
     pub m: i64,
     pub n_ssa: i64,
-    pub r2i: Vec<u64>,
-    pub ssa: Vec<u64>,
+    pub r2i: SsaArr,
+    pub ssa: SsaArr,
+}
+
+/// Sampled-SA array storage: owned `Vec<u64>` (generated or owned
+/// restore, the original path) or an mmap-backed byte slice
+/// (`restore_mmap_file`, ADR-058) with unaligned LE reads.
+pub enum SsaArr {
+    Owned(Vec<u64>),
+    Mapped(std::sync::Arc<memmap2::Mmap>, usize, usize),
+}
+
+impl SsaArr {
+    pub fn len(&self) -> usize {
+        match self {
+            SsaArr::Owned(v) => v.len(),
+            SsaArr::Mapped(_, _, n) => *n,
+        }
+    }
+
+    pub fn get(&self, i: usize) -> u64 {
+        match self {
+            SsaArr::Owned(v) => v[i],
+            SsaArr::Mapped(m, off, _) => {
+                let b = &m[*off + i * 8..*off + i * 8 + 8];
+                u64::from_le_bytes(b.try_into().unwrap())
+            }
+        }
+    }
+
+    pub fn set(&mut self, i: usize, val: u64) {
+        match self {
+            SsaArr::Owned(v) => v[i] = val,
+            SsaArr::Mapped(_, _, _) => panic!("set on mmap-backed SsaArr"),
+        }
+    }
 }
 
 fn mask_of(ss: i32) -> i64 {
@@ -32,8 +66,8 @@ pub fn gen(f: &Fmi, ssa_shift: i32, n_threads: i32) -> Ssa {
         ms,
         m,
         n_ssa,
-        r2i: vec![0u64; m.max(0) as usize],
-        ssa: vec![0u64; n_ssa.max(0) as usize],
+        r2i: SsaArr::Owned(vec![0u64; m.max(0) as usize]),
+        ssa: SsaArr::Owned(vec![0u64; n_ssa.max(0) as usize]),
     };
     let mask = mask_of(ssa_shift);
     // Permutation path for large indexes: build LF perm in one sequential
@@ -166,10 +200,10 @@ pub fn gen(f: &Fmi, ssa_shift: i32, n_threads: i32) -> Ssa {
             });
             for (sw_, rw_) in results {
                 for (x, v) in sw_ {
-                    sa.ssa[x] = v;
+                    sa.ssa.set(x, v);
                 }
                 for (x, v) in rw_ {
-                    sa.r2i[x] = v;
+                    sa.r2i.set(x, v);
                 }
             }
         } else {
@@ -177,10 +211,10 @@ pub fn gen(f: &Fmi, ssa_shift: i32, n_threads: i32) -> Ssa {
             let mut rw_: Vec<(usize, u64)> = Vec::new();
             run_range(0, m, &mut sw_, &mut rw_);
             for (x, v) in sw_ {
-                sa.ssa[x] = v;
+                sa.ssa.set(x, v);
             }
             for (x, v) in rw_ {
-                sa.r2i[x] = v;
+                sa.r2i.set(x, v);
             }
         }
         return sa;
@@ -246,10 +280,10 @@ pub fn gen(f: &Fmi, ssa_shift: i32, n_threads: i32) -> Ssa {
         });
         for (ssa_w, r2i_w) in results {
             for (x, v) in ssa_w {
-                sa.ssa[x] = v;
+                sa.ssa.set(x, v);
             }
             for (x, v) in r2i_w {
-                sa.r2i[x] = v;
+                sa.r2i.set(x, v);
             }
         }
         return sa;
@@ -270,20 +304,20 @@ pub fn gen(f: &Fmi, ssa_shift: i32, n_threads: i32) -> Ssa {
                         crate::log::assert_fail("ssa.c:30: ssa_gen1: Assertion `x < sa->n_ssa'");
                     }
                     if x >= 0 {
-                        sa.ssa[x as usize] = l as u64;
+                        sa.ssa.set(x as usize, l as u64);
                         buf.push(x as usize);
                     }
                 }
             } else {
-                sa.r2i[k as usize] = k0 as u64;
+                sa.r2i.set(k as usize, k0 as u64);
             }
             if c == 0 {
                 break;
             }
         }
         for &x in &buf {
-            let stored = sa.ssa[x] as i64;
-            sa.ssa[x] = (((l - 1 - stored).wrapping_shl(ms as u32)) | k0) as u64;
+            let stored = sa.ssa.get(x) as i64;
+            sa.ssa.set(x, (((l - 1 - stored).wrapping_shl(ms as u32)) | k0) as u64);
         }
     }
     sa
@@ -297,11 +331,11 @@ impl Ssa {
         out.extend_from_slice(&(self.ms as u32).to_le_bytes());
         out.extend_from_slice(&self.m.to_le_bytes());
         out.extend_from_slice(&self.n_ssa.to_le_bytes());
-        for v in &self.r2i {
-            out.extend_from_slice(&v.to_le_bytes());
+        for i in 0..self.r2i.len() {
+            out.extend_from_slice(&self.r2i.get(i).to_le_bytes());
         }
-        for v in &self.ssa {
-            out.extend_from_slice(&v.to_le_bytes());
+        for i in 0..self.ssa.len() {
+            out.extend_from_slice(&self.ssa.get(i).to_le_bytes());
         }
         out
     }
@@ -344,14 +378,69 @@ impl Ssa {
             ms,
             m,
             n_ssa,
-            r2i,
-            ssa,
+            r2i: SsaArr::Owned(r2i),
+            ssa: SsaArr::Owned(ssa),
         })
     }
 
     pub fn restore_file(path: &[u8]) -> Option<Ssa> {
         let data = crate::mrope::read_all_file_or_stdin(path)?;
         Ssa::restore_data(&data)
+    }
+
+    /// mmap-backed restore (ADR-058): header parse only, arrays are
+    /// slices over the mapping; pages fault in on demand during
+    /// locates instead of a full single-threaded read+copy at load.
+    pub fn restore_mmap_file(path: &[u8]) -> Option<Ssa> {
+        if cfg!(not(target_endian = "little")) || path == b"-" {
+            return None;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let p = std::path::Path::new(std::ffi::OsStr::from_bytes(path));
+        let file = std::fs::File::open(p).ok()?;
+        let mmap = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+        if mmap.len() < 28 || &mmap[0..4] != b"SSA\x01" {
+            return None;
+        }
+        let rd32 = |pos: usize| -> u32 {
+            u32::from_le_bytes(mmap[pos..pos + 4].try_into().unwrap())
+        };
+        let rd64 = |pos: usize| -> u64 {
+            u64::from_le_bytes(mmap[pos..pos + 8].try_into().unwrap())
+        };
+        let ss = rd32(4) as i32;
+        let ms = rd32(8) as i32;
+        let m = rd64(12) as i64;
+        let n_ssa = rd64(20) as i64;
+        if m < 0 || n_ssa < 0 || m > 1_000_000_000 || n_ssa > 1_000_000_000 {
+            return None;
+        }
+        let need = 28usize
+            .checked_add((m as usize).checked_mul(8)?)?
+            .checked_add((n_ssa as usize).checked_mul(8)?)?;
+        if mmap.len() < need {
+            return None;
+        }
+        let map = std::sync::Arc::new(mmap);
+        Some(Ssa {
+            ss,
+            ms,
+            m,
+            n_ssa,
+            r2i: SsaArr::Mapped(map.clone(), 28, m as usize),
+            ssa: SsaArr::Mapped(map, 28 + (m as usize) * 8, n_ssa as usize),
+        })
+    }
+
+    /// mmap restore with the original owned restore as fallback
+    /// (legacy code path preserved verbatim above).
+    pub fn restore_mmap_or_file(path: &[u8]) -> Option<Ssa> {
+        if path != b"-" {
+            if let Some(sa) = Self::restore_mmap_file(path) {
+                return Some(sa);
+            }
+        }
+        Self::restore_file(path)
     }
 }
 
@@ -387,9 +476,10 @@ fn add_intv(
         if k >= lo {
             if l < ssa.ssa.len() {
                 let sid_mask: u64 = (1u64.wrapping_shl(ssa.ms as u32)).wrapping_sub(1);
+                let sv = ssa.ssa.get(l);
                 out.push(Pos {
-                    sid: (ssa.ssa[l] & sid_mask) as i64,
-                    pos: off + (ssa.ssa[l] >> (ssa.ms as u32 & 63)) as i64,
+                    sid: (sv & sid_mask) as i64,
+                    pos: off + (sv >> (ssa.ms as u32 & 63)) as i64,
                 });
             }
             if out.len() as i64 == max_sa {
@@ -428,16 +518,17 @@ pub fn single(f: &Fmi, sa: &Ssa, k_in: i64) -> Option<Pos> {
         k = f.acc[c as usize] + ok[c as usize];
         if c == 0 {
             return Some(Pos {
-                sid: sa.r2i[k as usize] as i64,
+                sid: sa.r2i.get(k as usize) as i64,
                 pos: x - 1,
             });
         }
     }
     let l = ((k - f.acc[1]) >> ss) as usize;
     let sid_mask: u64 = (1u64.wrapping_shl((sa.ms as u32) & 63)).wrapping_sub(1);
+    let sv = sa.ssa.get(l);
     Some(Pos {
-        sid: (sa.ssa[l] & sid_mask) as i64,
-        pos: x + (sa.ssa[l] >> ((sa.ms as u32) & 63)) as i64,
+        sid: (sv & sid_mask) as i64,
+        pos: x + (sv >> ((sa.ms as u32) & 63)) as i64,
     })
 }
 
@@ -475,7 +566,7 @@ pub fn multi(f: &Fmi, sa: &Ssa, lo: i64, hi: i64, max_sa: i64) -> Vec<Pos> {
         let mut l = ok[0];
         while l < ol[0] {
             out.push(Pos {
-                sid: sa.r2i[l as usize] as i64,
+                sid: sa.r2i.get(l as usize) as i64,
                 pos: x.off,
             });
             if out.len() as i64 == max_sa {
