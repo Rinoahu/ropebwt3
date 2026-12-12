@@ -268,6 +268,12 @@ fn compute_and_write_batch(opt: &MOpt, f: &Fmi, batch: &[RawSeq]) {
     const WINDOW_BYTES: usize = 256 << 20;
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| batch[b].len.cmp(&batch[a].len).then(a.cmp(&b)));
+    // Claim flags for out-of-order head claims (deadlock fix, ADR-057):
+    // a worker blocked at the retained-bytes gate may claim the head
+    // sequence (next_write) directly instead of waiting forever for
+    // the claim counter to reach its late longest-first position.
+    let taken: Vec<std::sync::atomic::AtomicBool> =
+        (0..n).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
     struct PipeState {
         done: std::collections::HashMap<usize, (usize, Computed)>,
         done_bytes: usize,
@@ -287,17 +293,50 @@ fn compute_and_write_batch(opt: &MOpt, f: &Fmi, batch: &[RawSeq]) {
             let cvar = &cvar;
             let order = &order;
             let budget = &budget;
-            scope.spawn(move || loop {
-                let oi = counter.fetch_add(1, Ordering::Relaxed);
-                if oi >= n {
-                    break;
-                }
-                let idx = order[oi];
-                {
-                    let mut st = state.lock().unwrap();
-                    while idx != st.next_write && st.done_bytes >= WINDOW_BYTES {
-                        st = cvar.wait(st).unwrap();
+            let taken = &taken;
+            scope.spawn(move || 'outer: loop {
+                // Claim the next unclaimed sequence in LPT order
+                // (skipping any already claimed as an out-of-order head).
+                let idx = loop {
+                    let oi = counter.fetch_add(1, Ordering::Relaxed);
+                    if oi >= n {
+                        break 'outer;
                     }
+                    let cand_idx = order[oi];
+                    if !taken[cand_idx].swap(true, Ordering::Relaxed) {
+                        break cand_idx;
+                    }
+                };
+                // Retained-bytes gate with head-claim fallback: if
+                // blocked, try to claim next_write out of order and
+                // compute it first (its completion unblocks the
+                // drain); otherwise wait for a completion notification.
+                'gate: loop {
+                    let mut st = state.lock().unwrap();
+                    if idx == st.next_write || st.done_bytes < WINDOW_BYTES {
+                        break 'gate;
+                    }
+                    let head = st.next_write;
+                    if !taken[head].swap(true, Ordering::Relaxed) {
+                        drop(st);
+                        budget.enter();
+                        let c = compute_seq(opt, f, &batch[head], tid, &budget);
+                        budget.exit();
+                        let cb = computed_retained_bytes(&c);
+                        let mut st = state.lock().unwrap();
+                        st.done_bytes += cb;
+                        st.done.insert(head, (cb, c));
+                        let mut nw = st.next_write;
+                        while let Some((cb2, c2)) = st.done.remove(&nw) {
+                            st.done_bytes = st.done_bytes.saturating_sub(cb2);
+                            write_one_seq(opt, f, &batch[nw], &c2);
+                            nw += 1;
+                            st.next_write = nw;
+                        }
+                        cvar.notify_all();
+                        continue 'gate;
+                    }
+                    st = cvar.wait(st).unwrap();
                 }
                 budget.enter();
                 let c = compute_seq(opt, f, &batch[idx], tid, &budget);

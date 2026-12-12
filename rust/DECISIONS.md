@@ -1051,3 +1051,30 @@ flake). The stop bound is heuristic (factor 2): a candidate with
 low chain score but very long exact flanks could in principle
 outscore the kept set after the stop fires -- the same bargain
 as BLAST's lazy gapped extension, confined to explicit -p runs.
+
+## ADR-057: Fix pipeline gate deadlock (out-of-order head claim)
+Status: accepted (2026-12-11)
+Context: sw2_h/sw3_h/sw4_h (and sw2-sw4) with -Q>125 appeared to
+suspend forever on a mixed-length fasta. Root cause is a genuine
+deadlock in the ADR-046 retained-bytes gate, independent of -Q
+itself: workers claim longest-first, then block at the gate
+holding their claims; if retained completed-but-unwritten bytes
+reach 256MB before the claim counter reaches the head sequence
+(a short first sequence sits late in longest-first order), every
+worker blocks holding a claim, the head is never claimed, and
+next_write never advances. Larger -Q reaches the cap sooner
+(more retained hits per completed sequence), hence the empirical
+~125 threshold on the user's file. The head-bypass in the gate
+only helped if the head was already claimed.
+Decision: claim flags (taken[]) per sequence; normal claims skip
+already-taken entries, and a gate-blocked worker tries to claim
+next_write out of order -- on success it computes the head first
+(then re-gates for its original claim, which it retains), on
+failure it waits as before. Exactly one claimer per sequence is
+guaranteed by the atomic swap; output order unchanged.
+Consequences: deadlock repro (300bp head + 60x10kb longs, --seq
+-H6000 -p1000 -t8 vs frontier index): pre-fix binary hangs with
+0 bytes output past 90s timeout; fixed binary completes in
+138s with all 61000 lines including the head sequence. Mixed2
+and hiocc600 outputs identical; cargo test 15/15; battery3 ALL OK
+on rerun (recurring transient build -n2 flake).
