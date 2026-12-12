@@ -1026,3 +1026,28 @@ lines), -T3000 filters all candidates (0 lines, no DP), -T2000
 output); cargo test 15/15; battery3 ALL OK. Threshold units are
 the active scoring scheme's (default match2/mis4: exact 1680bp
 chain span prescores ~2.2-3k, flanks excluded).
+
+## ADR-056: Lazy early-stop for parallel builds when -p caps output
+Status: accepted (2026-12-11)
+Context: -Q0 removes the top-N cap, so -p1 runs DP-built the
+entire 2000-candidate hi-occ pool (each build extracting and
+DP-aligning megabase spans) before discarding all but one hit --
+on the huge Ecoli index this appeared to run forever (user CPU
+>240min and counting). The streaming collector bounded retention
+but not work.
+Decision: in the parallel streaming build only, when max_pos>0 a
+collector-side stop flag ends candidate claiming once the kept
+set is full (cap_out), at least max(64, 4*cap_out) candidates
+have been received, and no remaining candidate can plausibly
+displace the weakest kept hit (suffix-max chain score x2xpmatch
+<= weakest kept DP score). In-flight builds finish and are still
+collected; sequential (-t1/granted=0) path is unchanged and still
+builds the full pool. No lazy stop when -p is unset.
+Consequences: frontier -Q0 -H6000 -p1 -t8: 16.1s -> 3.6s, output
+identical; hi9000 -Q0 -p1 -t8: top hit identical to sw2 in 7.1s;
+mixed2 without -p: identical output, lazy stop disabled; cargo
+test 15/15; battery3 ALL OK on rerun (one transient build -n2
+flake). The stop bound is heuristic (factor 2): a candidate with
+low chain score but very long exact flanks could in principle
+outscore the kept set after the stop fires -- the same bargain
+as BLAST's lazy gapped extension, confined to explicit -p runs.

@@ -1864,6 +1864,24 @@ pub fn align(
             ov as f64 > 0.5 * (b.qlen.min(a.qlen) as f64)
                 && (b.pos[0].sid >> 1) == (a.pos[0].sid >> 1)
         };
+        // Lazy early-stop (only when -p caps output): once the kept
+        // set is full and enough candidates have been built, workers
+        // stop claiming new ones when no remaining candidate's chain
+        // score (x2 safety factor x pmatch) can beat the weakest kept
+        // DP score. Bounds builds for -p1/-Q0-style runs instead of
+        // building the whole 2000-candidate pool to keep one hit.
+        let lazy_stop = max_pos > 0;
+        let min_builds: usize = (4 * cap_out).max(64);
+        let suffix_max: Vec<i32> = if lazy_stop {
+            let mut v = vec![0i32; cand.len() + 1];
+            for i in (0..cand.len()).rev() {
+                v[i] = v[i + 1].max(cand[i].0);
+            }
+            v
+        } else {
+            Vec::new()
+        };
+        let stop_flag = std::sync::atomic::AtomicBool::new(false);
         let counter = std::sync::atomic::AtomicUsize::new(0);
         let (tx, rx) =
             std::sync::mpsc::sync_channel::<(usize, Option<SwHit>)>(2 * n_threads);
@@ -1873,9 +1891,16 @@ pub fn align(
                 let counter = &counter;
                 let cand = &cand;
                 let build_hit = &build_hit;
+                let stop_flag = &stop_flag;
                 scope.spawn(move || loop {
+                    if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
                     let i = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if i >= cand.len() {
+                        break;
+                    }
+                    if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
                     let r = build_hit(&cand[i].1, cand[i].0);
@@ -1886,8 +1911,10 @@ pub fn align(
             }
             drop(tx);
             let mut kept: Vec<(usize, SwHit)> = Vec::new();
+            let mut received: usize = 0;
             while let Ok((idx, opt_hit)) = rx.recv() {
                 let Some(hit) = opt_hit else { continue };
+                received += 1;
                 let blocked = kept.iter().any(|(ei, eh)| {
                     (eh.score > hit.score || (eh.score == hit.score && *ei < idx))
                         && dup_pair(eh, &hit)
@@ -1907,6 +1934,13 @@ pub fn align(
                     .unwrap_or(kept.len());
                 kept.insert(pos, (idx, hit));
                 kept.truncate(cap_out);
+                if lazy_stop && kept.len() >= cap_out && received >= min_builds {
+                    let next_idx = counter.load(std::sync::atomic::Ordering::Relaxed).min(cand.len());
+                    let weakest = kept.last().map(|(_, h)| h.score).unwrap_or(0);
+                    if (suffix_max[next_idx] as i64) * 2 * (pmatch as i64) <= weakest as i64 {
+                        stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
             kept.into_iter().map(|(_, h)| h).collect::<Vec<SwHit>>()
         });
