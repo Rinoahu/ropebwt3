@@ -266,6 +266,15 @@ fn compute_and_write_batch(opt: &MOpt, f: &Fmi, batch: &[RawSeq]) {
     // most threads idle on mixed-length batches). The head sequence
     // itself always bypasses the gate, guaranteeing progress.
     const WINDOW_BYTES: usize = 256 << 20;
+    // Hard retained-bytes cap for the gate bypass below (ADR-061):
+    // while the head sequence is already being computed by another
+    // worker, gated workers may keep computing their claimed
+    // sequences until retained bytes reach this cap, instead of
+    // idling on the condvar until the head drains. Without this,
+    // large per-query payloads (e.g. -p>128 hits retained per
+    // completed query) closed the soft window constantly and the
+    // pipeline convoyed onto one head-computing worker at a time.
+    const HARD_CAP_BYTES: usize = 4 * WINDOW_BYTES;
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| batch[b].len.cmp(&batch[a].len).then(a.cmp(&b)));
     // Claim flags for out-of-order head claims (deadlock fix, ADR-057):
@@ -276,14 +285,23 @@ fn compute_and_write_batch(opt: &MOpt, f: &Fmi, batch: &[RawSeq]) {
         (0..n).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
     struct PipeState {
         done: std::collections::HashMap<usize, (usize, Computed)>,
+        // Retained bytes of completed-but-unwritten results,
+        // including chunks already extracted for writing (ADR-061).
         done_bytes: usize,
+        // Next index to extract from `done` (contiguous completions).
         next_write: usize,
+        // Next index allowed to write (ordered write turn, ADR-061).
+        write_next: usize,
+        // Indices whose claimer has passed the gate and is computing.
+        in_flight: std::collections::HashSet<usize>,
     }
     let counter = AtomicUsize::new(0);
     let state = std::sync::Mutex::new(PipeState {
         done: std::collections::HashMap::new(),
         done_bytes: 0,
         next_write: 0,
+        write_next: 0,
+        in_flight: std::collections::HashSet::new(),
     });
     let cvar = std::sync::Condvar::new();
     std::thread::scope(|scope| {
@@ -294,7 +312,51 @@ fn compute_and_write_batch(opt: &MOpt, f: &Fmi, batch: &[RawSeq]) {
             let order = &order;
             let budget = &budget;
             let taken = &taken;
-            scope.spawn(move || 'outer: loop {
+            scope.spawn(move || {
+                // Completion path (ADR-061): insert under the state
+                // lock, extract the contiguous chunk starting at
+                // next_write, then write it *outside* the lock in
+                // index order (write_next turn), so a long drain no
+                // longer blocks other workers from inserting or
+                // checking the gate. Extracted bytes stay counted in
+                // done_bytes until written, preserving the retained
+                // bound. `finish` is called with no locks/budget held.
+                let finish = |idx: usize, c: Computed| {
+                    let cb = computed_retained_bytes(&c);
+                    let mut chunk: Vec<(usize, usize, Computed)> = Vec::new();
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.done_bytes += cb;
+                        st.done.insert(idx, (cb, c));
+                        st.in_flight.remove(&idx);
+                        let mut nw = st.next_write;
+                        while let Some((cb2, c2)) = st.done.remove(&nw) {
+                            chunk.push((nw, cb2, c2));
+                            nw += 1;
+                        }
+                        st.next_write = nw;
+                        cvar.notify_all();
+                        if chunk.is_empty() {
+                            return;
+                        }
+                        let first = chunk[0].0;
+                        while st.write_next != first {
+                            st = cvar.wait(st).unwrap();
+                        }
+                    }
+                    let mut chunk_bytes = 0usize;
+                    let mut last = chunk[0].0;
+                    for (wi, cb2, c2) in &chunk {
+                        write_one_seq(opt, f, &batch[*wi], c2);
+                        chunk_bytes += *cb2;
+                        last = *wi;
+                    }
+                    let mut st = state.lock().unwrap();
+                    st.done_bytes = st.done_bytes.saturating_sub(chunk_bytes);
+                    st.write_next = last + 1;
+                    cvar.notify_all();
+                };
+                'outer: loop {
                 // Claim the next unclaimed sequence in LPT order
                 // (skipping any already claimed as an out-of-order head).
                 let idx = loop {
@@ -311,29 +373,28 @@ fn compute_and_write_batch(opt: &MOpt, f: &Fmi, batch: &[RawSeq]) {
                 // blocked, try to claim next_write out of order and
                 // compute it first (its completion unblocks the
                 // drain); otherwise wait for a completion notification.
+                // ADR-061: while the head is already in flight, gated
+                // workers may also compute their claimed sequences
+                // until the hard cap, instead of convoying onto the
+                // single head computer.
                 'gate: loop {
                     let mut st = state.lock().unwrap();
-                    if idx == st.next_write || st.done_bytes < WINDOW_BYTES {
+                    if idx == st.next_write
+                        || st.done_bytes < WINDOW_BYTES
+                        || (st.in_flight.contains(&st.next_write)
+                            && st.done_bytes < HARD_CAP_BYTES)
+                    {
+                        st.in_flight.insert(idx);
                         break 'gate;
                     }
                     let head = st.next_write;
                     if !taken[head].swap(true, Ordering::Relaxed) {
+                        st.in_flight.insert(head);
                         drop(st);
                         budget.enter();
                         let c = compute_seq(opt, f, &batch[head], tid, &budget);
                         budget.exit();
-                        let cb = computed_retained_bytes(&c);
-                        let mut st = state.lock().unwrap();
-                        st.done_bytes += cb;
-                        st.done.insert(head, (cb, c));
-                        let mut nw = st.next_write;
-                        while let Some((cb2, c2)) = st.done.remove(&nw) {
-                            st.done_bytes = st.done_bytes.saturating_sub(cb2);
-                            write_one_seq(opt, f, &batch[nw], &c2);
-                            nw += 1;
-                            st.next_write = nw;
-                        }
-                        cvar.notify_all();
+                        finish(head, c);
                         continue 'gate;
                     }
                     st = cvar.wait(st).unwrap();
@@ -341,18 +402,8 @@ fn compute_and_write_batch(opt: &MOpt, f: &Fmi, batch: &[RawSeq]) {
                 budget.enter();
                 let c = compute_seq(opt, f, &batch[idx], tid, &budget);
                 budget.exit();
-                let cb = computed_retained_bytes(&c);
-                let mut st = state.lock().unwrap();
-                st.done_bytes += cb;
-                st.done.insert(idx, (cb, c));
-                let mut nw = st.next_write;
-                while let Some((cb, c)) = st.done.remove(&nw) {
-                    st.done_bytes = st.done_bytes.saturating_sub(cb);
-                    write_one_seq(opt, f, &batch[nw], &c);
-                    nw += 1;
-                    st.next_write = nw;
+                finish(idx, c);
                 }
-                cvar.notify_all();
             });
         }
     });

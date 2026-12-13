@@ -1058,7 +1058,18 @@ pub fn align(
         } else {
             2000
         };
-        let need_sids: usize = cap_out.saturating_mul(2).max(64);
+        // ADR-061: do not scale the retry early-stop quota linearly
+        // with an explicit -p beyond 256 distinct sids. -p is an
+        // output cap, not evidence that 2*cap distinct references
+        // exist; at -p>128 the uncapped quota (e.g. 258 for a gene
+        // with 257 copies, 4000 at -p2000) is often unreachable, so
+        // the retry burned its full sequential locate budget on
+        // every query. Unset -p (cap_out=2000) keeps prior behavior.
+        let need_sids: usize = if max_pos > 0 {
+            cap_out.saturating_mul(2).max(64).min(256)
+        } else {
+            cap_out.saturating_mul(2).max(64)
+        };
         let mut sid_counts: std::collections::HashMap<i64, usize> =
             std::collections::HashMap::new();
         let mut quota_sids: usize = 0;
@@ -1949,7 +1960,15 @@ pub fn align(
         // DP score. Bounds builds for -p1/-Q0-style runs instead of
         // building the whole 2000-candidate pool to keep one hit.
         let lazy_stop = max_pos > 0;
-        let min_builds: usize = (4 * cap_out).max(64);
+        // ADR-061: cap the lazy-stop sample floor at 256 builds for
+        // large -p (kept.len() >= cap_out already implies at least
+        // cap_out hits received); otherwise -p1000 forced 4000
+        // builds before the stop could ever fire.
+        let min_builds: usize = if cap_out > 128 {
+            256
+        } else {
+            (4 * cap_out).max(64)
+        };
         let suffix_max: Vec<i32> = if lazy_stop {
             let mut v = vec![0i32; cand.len() + 1];
             for i in (0..cand.len()).rev() {

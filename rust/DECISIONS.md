@@ -1195,3 +1195,49 @@ post-fix against the actual server sidecar header (28-byte read
 only, no search run): core_nt_0 .ssa has ss=8, ms=27,
 m=132299976, n_ssa=4263841665, file_len=35169133156 ==
 expected_len -- a valid file rejected solely by the old cap.
+
+## ADR-061: Pipeline gate convoy fix + -p scaling caps for retry/lazy-stop
+Status: accepted (2026-12-12)
+Context: User report: with -p>128, sw2-sw4/sw2_h-sw4_h on the
+server run for a very long time and collapse to ~1 thread after
+some minutes. Review (no literal 128 threshold in code; all six
+commands share the search pipeline and minidp::align) found the
+retained-bytes gate in compute_and_write_batch convoying: once
+done_bytes reached the 256MB soft window, non-head workers sat
+on the condvar holding claims while missing heads were computed
+one at a time in index order, and drain writes were performed
+while holding the state mutex -- with large per-query retained
+payloads at -p>128 (computed_retained_bytes sums every hit's
+cs/CIGAR/rseq) the gate stayed closed for long stretches, leaving
+a single computing worker whose intra-query stages are mostly
+sequential in saturated batches. Contributing -p scaling in
+minidp: retry need_sids = 2*cap_out grew unbounded with -p
+(often unreachable, e.g. 258 required vs 257 copies), forcing
+full sequential locate-budget scans; parallel-build lazy-stop
+required 4*cap_out received builds before it could fire.
+Small-index repros (frontier deadlock.fa/deadlock2.fa) finished
+in parallel before the fix, so the convoy needs huge-index
+page-fault times to dominate; pre-change search.rs/minidp.rs
+backed up to /tmp/opencode/backup_pre_pfix/ per user request.
+Decision: (1) Gate bypass: track in_flight indices (gate-passed
+claimants); while the head (next_write) is in flight, gated
+workers may compute their claims until a hard cap of 4*256MB
+retained bytes instead of idling. (2) Drain writes outside the
+state mutex: completions extract the contiguous chunk under the
+lock (bytes stay counted in done_bytes until written), wait for
+their write_next turn on the condvar, write outside the lock in
+index order, then account bytes/write_next and notify. Output
+order is unchanged. (3) Retry quota: for explicit -p>0,
+need_sids = min(max(64,2*cap_out),256); unset -p behavior
+(4000) is unchanged. (4) Lazy-stop min_builds capped at 256 for
+cap_out>128 (<=128 unchanged; kept-full already implies
+received>=cap_out). Sequential fallbacks (intra<=1 stages,
+sequential build path) are untouched.
+Consequences: cargo test 17/17; outputs byte-identical to the
+pre-fix binary on deadlock.fa -p129 (5289 lines, -t8 and -t32),
+deadlock2.fa -p1000 --seq (61000 lines), hiocc600, hi9000 sw2
+and sw2_h top hits; hi9000 -p129 returns 129 hits in 12.6s;
+battery3 ALL OK. At server scale the gate now keeps workers
+computing while the head is in flight (bounded by the 1GB hard
+cap) and drains no longer block insertions, removing the
+single-thread convoy phases for -p>128.
