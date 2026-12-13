@@ -1149,3 +1149,49 @@ identical; cargo test 15/15; battery3 ALL OK. On the server the
 user must generate the .ssa sidecar (`ropebwt3 ssa`) if it is
 missing -- no code path can locate hits without sampled SA --
 and the pass-2 rescue covers the occ>8192 case once SSA loads.
+
+## ADR-060: Remove arbitrary 1e9-entry SSA restore cap; fail fast + diagnostics
+Status: accepted (2026-12-12)
+Context: User rerun on core_nt_0 with ADR-059 binary: BWT loads,
+then `ERROR: failed to load sampled suffix array from file
+"...core_nt_0.fsa.fmd.ssa"` (~54s later -- the owned fallback
+re-read the whole huge file only to reject it identically), then
+the ADR-059 precondition error. The .ssa file exists and is
+attempted; both restore paths rejected it. Cause: an invented
+sanity cap `m > 1_000_000_000 || n_ssa > 1_000_000_000` in
+restore_data and restore_mmap_file (no such check in C
+rb3_ssa_restore, which allocates m/n_ssa directly). At core_nt
+scale n_ssa=(total_len>>ss) and/or m=2*n_seq exceed 1e9, so every
+large SSA was rejected -- this, not a missing sidecar, was the
+original core_nt no-hit root cause (legacy sw without -p emitted
+unlocated * lines; sw2 silently returned nothing). ADR-059's
+"generate the sidecar if missing" advice is superseded for this
+case. Pre-change ssa.rs/fm_index.rs backed up to
+/tmp/opencode/backup_pre_ssafix/.
+Decision: drop the numeric cap in both restore paths; validate
+instead with overflow-checked arithmetic that 28+8m+8*n_ssa fits
+the actual input (mapping/file length), which also bounds owned
+allocations by input size. mmap restore is classified
+Loaded/Invalid/Unavailable: an invalid header (bad magic,
+negative counts, need>len) fails fast with no owned whole-file
+re-read, while Unavailable (open/map failure, stdin, non-LE)
+keeps the original owned fallback verbatim. On SSA load failure
+load_all adds a header diagnostic line (28-byte read only:
+m, n_ssa, file_len, expected_len). The sequential load_all SSA
+block now also uses restore_mmap_or_file (owned path retained
+inside it as fallback) so huge files are not owned-read when the
+sid sidecar is absent. The C-identical unconditional "loaded the
+sampled suffix array" line (fm-index.c logs it even on failure)
+is preserved.
+Consequences: new unit tests -- sparse >1e9-entry SSA mmap-loads
+with correct edge values, truncated headers rejected without
+huge allocation/re-read, header_info reports mismatch; cargo
+test 17/17; hiocc600 identical, hi9000 top hit identical,
+truncated-SSA diagnostic verified end-to-end, battery3 ALL OK.
+Valid core_nt-scale SSA files now load via mmap in O(1) header
+time; genuinely truncated files are reported with exact
+expected vs actual lengths instead of a bare ERROR. Confirmed
+post-fix against the actual server sidecar header (28-byte read
+only, no search run): core_nt_0 .ssa has ss=8, ms=27,
+m=132299976, n_ssa=4263841665, file_len=35169133156 ==
+expected_len -- a valid file rejected solely by the old cap.

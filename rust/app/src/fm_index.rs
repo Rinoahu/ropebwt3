@@ -350,6 +350,7 @@ impl Fmi {
                             msg.extend_from_slice(&ssa_buf);
                             msg.extend_from_slice(b"\"\n");
                             log::elog(&msg);
+                            log_ssa_header_info(&ssa_buf);
                         }
                     }
                     Some(sa) => {
@@ -393,7 +394,7 @@ impl Fmi {
             let mut buf = path.to_vec();
             buf.extend_from_slice(b".ssa");
             if file_readable(&buf) {
-                match Ssa::restore_file(&buf) {
+                match Ssa::restore_mmap_or_file(&buf) {
                     None => {
                         if log::VERBOSE >= 1 {
                             let mut msg =
@@ -401,6 +402,7 @@ impl Fmi {
                             msg.extend_from_slice(&buf);
                             msg.extend_from_slice(b"\"\n");
                             log::elog(&msg);
+                            log_ssa_header_info(&buf);
                         }
                     }
                     Some(sa) => {
@@ -449,6 +451,23 @@ impl Fmi {
             }
         }
         Ok(f)
+    }
+}
+
+/// On SSA load failure, report the on-disk header (28-byte read only)
+/// so a truncated/invalid huge sidecar is diagnosable without
+/// re-reading the file (ADR-060).
+fn log_ssa_header_info(path: &[u8]) {
+    if let Some((m, n_ssa, file_len)) = Ssa::header_info(path) {
+        let need: i128 = 28 + 8 * (m as i128) + 8 * (n_ssa as i128);
+        let msg = format!(
+            "ERROR: SSA header m={} n_ssa={} file_len={} expected_len={}\n",
+            m, n_ssa, file_len, need
+        )
+        .into_bytes();
+        log::elog(&msg);
+    } else if log::VERBOSE >= 1 {
+        log::elog(b"ERROR: SSA header unreadable or bad magic (first 28 bytes)\n");
     }
 }
 

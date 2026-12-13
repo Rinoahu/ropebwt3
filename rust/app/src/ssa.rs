@@ -48,6 +48,16 @@ impl SsaArr {
     }
 }
 
+/// Outcome of an mmap restore attempt: the mapping could not be
+/// created (`Unavailable`, owned fallback applies), the mapping was
+/// created but the header is invalid (`Invalid`, owned fallback
+/// would reject the same header), or the SSA loaded.
+enum MmapAttempt {
+    Loaded(Ssa),
+    Invalid,
+    Unavailable,
+}
+
 fn mask_of(ss: i32) -> i64 {
     // C: (1<<ss)-1 in i32
     (1i32.wrapping_shl(ss as u32).wrapping_sub(1)) as i64
@@ -362,7 +372,17 @@ impl Ssa {
         let ms = rd32(8) as i32;
         let m = rd64(12) as i64;
         let n_ssa = rd64(20) as i64;
-        if m < 0 || n_ssa < 0 || m > 1_000_000_000 || n_ssa > 1_000_000_000 {
+        if m < 0 || n_ssa < 0 {
+            return None;
+        }
+        // No arbitrary size cap (the previous 1e9 limit rejected valid
+        // core_nt-scale SSA files, ADR-060); instead require the
+        // declared arrays to fit in the input, which also bounds the
+        // allocations below by the input size.
+        let need = 28usize
+            .checked_add((m as usize).checked_mul(8)?)?
+            .checked_add((n_ssa as usize).checked_mul(8)?)?;
+        if data.len() < need {
             return None;
         }
         let mut r2i = vec![0u64; m as usize];
@@ -391,16 +411,32 @@ impl Ssa {
     /// mmap-backed restore (ADR-058): header parse only, arrays are
     /// slices over the mapping; pages fault in on demand during
     /// locates instead of a full single-threaded read+copy at load.
+    /// No arbitrary size cap (ADR-060): the declared arrays must fit
+    /// in the mapping, checked with overflow-checked arithmetic.
+    #[allow(dead_code)] // exercised by tests; load path uses _or_file
     pub fn restore_mmap_file(path: &[u8]) -> Option<Ssa> {
+        match Self::restore_mmap_attempt(path) {
+            MmapAttempt::Loaded(sa) => Some(sa),
+            _ => None,
+        }
+    }
+
+    fn restore_mmap_attempt(path: &[u8]) -> MmapAttempt {
         if cfg!(not(target_endian = "little")) || path == b"-" {
-            return None;
+            return MmapAttempt::Unavailable;
         }
         use std::os::unix::ffi::OsStrExt;
         let p = std::path::Path::new(std::ffi::OsStr::from_bytes(path));
-        let file = std::fs::File::open(p).ok()?;
-        let mmap = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+        let file = match std::fs::File::open(p) {
+            Ok(f) => f,
+            Err(_) => return MmapAttempt::Unavailable,
+        };
+        let mmap = match unsafe { memmap2::Mmap::map(&file) } {
+            Ok(m) => m,
+            Err(_) => return MmapAttempt::Unavailable,
+        };
         if mmap.len() < 28 || &mmap[0..4] != b"SSA\x01" {
-            return None;
+            return MmapAttempt::Invalid;
         }
         let rd32 = |pos: usize| -> u32 {
             u32::from_le_bytes(mmap[pos..pos + 4].try_into().unwrap())
@@ -412,17 +448,21 @@ impl Ssa {
         let ms = rd32(8) as i32;
         let m = rd64(12) as i64;
         let n_ssa = rd64(20) as i64;
-        if m < 0 || n_ssa < 0 || m > 1_000_000_000 || n_ssa > 1_000_000_000 {
-            return None;
+        if m < 0 || n_ssa < 0 {
+            return MmapAttempt::Invalid;
         }
-        let need = 28usize
-            .checked_add((m as usize).checked_mul(8)?)?
-            .checked_add((n_ssa as usize).checked_mul(8)?)?;
+        let need = match 28usize
+            .checked_add((m as usize).checked_mul(8).unwrap_or(usize::MAX))
+            .and_then(|x| x.checked_add((n_ssa as usize).checked_mul(8).unwrap_or(usize::MAX)))
+        {
+            Some(n) => n,
+            None => return MmapAttempt::Invalid,
+        };
         if mmap.len() < need {
-            return None;
+            return MmapAttempt::Invalid;
         }
         let map = std::sync::Arc::new(mmap);
-        Some(Ssa {
+        MmapAttempt::Loaded(Ssa {
             ss,
             ms,
             m,
@@ -433,14 +473,38 @@ impl Ssa {
     }
 
     /// mmap restore with the original owned restore as fallback
-    /// (legacy code path preserved verbatim above).
+    /// (legacy code path preserved verbatim above). When the mapping
+    /// was created but the header is invalid, the owned parser would
+    /// reject the same header, so fail fast instead of re-reading a
+    /// multi-GB file only to reject it again (ADR-060).
     pub fn restore_mmap_or_file(path: &[u8]) -> Option<Ssa> {
         if path != b"-" {
-            if let Some(sa) = Self::restore_mmap_file(path) {
-                return Some(sa);
+            match Self::restore_mmap_attempt(path) {
+                MmapAttempt::Loaded(sa) => return Some(sa),
+                MmapAttempt::Invalid => return None,
+                MmapAttempt::Unavailable => {}
             }
         }
         Self::restore_file(path)
+    }
+
+    /// Header-only diagnostics for load-failure reporting: reads the
+    /// first 28 bytes (never the whole file) and returns
+    /// (m, n_ssa, file_len) when the magic matches.
+    pub fn header_info(path: &[u8]) -> Option<(i64, i64, u64)> {
+        use std::io::Read;
+        use std::os::unix::ffi::OsStrExt;
+        let p = std::path::Path::new(std::ffi::OsStr::from_bytes(path));
+        let mut f = std::fs::File::open(p).ok()?;
+        let file_len = f.metadata().ok()?.len();
+        let mut h = [0u8; 28];
+        f.read_exact(&mut h).ok()?;
+        if &h[0..4] != b"SSA\x01" {
+            return None;
+        }
+        let m = i64::from_le_bytes(h[12..20].try_into().ok()?);
+        let n_ssa = i64::from_le_bytes(h[20..28].try_into().ok()?);
+        Some((m, n_ssa, file_len))
     }
 }
 
@@ -590,4 +654,77 @@ pub fn multi(f: &Fmi, sa: &Ssa, lo: i64, hi: i64, max_sa: i64) -> Vec<Pos> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+
+    fn header(m: i64, n_ssa: i64) -> Vec<u8> {
+        let mut h = Vec::with_capacity(28);
+        h.extend_from_slice(b"SSA\x01");
+        h.extend_from_slice(&8u32.to_le_bytes());
+        h.extend_from_slice(&31u32.to_le_bytes());
+        h.extend_from_slice(&m.to_le_bytes());
+        h.extend_from_slice(&n_ssa.to_le_bytes());
+        h
+    }
+
+    fn tmp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("rb3_ssa_test_{}_{}.ssa", tag, std::process::id()))
+    }
+
+    /// ADR-060: a valid SSA claiming more than the old 1e9-entry cap
+    /// must mmap-load (sparse file; only header/edge pages touched).
+    #[test]
+    fn mmap_restore_accepts_over_cap_sizes() {
+        let m: i64 = 1_000_000_001;
+        let n_ssa: i64 = 3;
+        let need = 28u64 + 8 * m as u64 + 8 * n_ssa as u64;
+        let path = tmp_path("big");
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&header(m, n_ssa)).unwrap();
+            f.set_len(need).unwrap();
+            f.seek(SeekFrom::Start(28)).unwrap();
+            f.write_all(&42u64.to_le_bytes()).unwrap();
+            f.seek(SeekFrom::Start(28 + 8 * (m as u64 - 1))).unwrap();
+            f.write_all(&43u64.to_le_bytes()).unwrap();
+            f.seek(SeekFrom::Start(28 + 8 * m as u64)).unwrap();
+            f.write_all(&44u64.to_le_bytes()).unwrap();
+        }
+        let pb = path.as_os_str().as_encoded_bytes();
+        let sa = Ssa::restore_mmap_file(pb).expect("over-cap mmap restore");
+        assert_eq!(sa.m, m);
+        assert_eq!(sa.n_ssa, n_ssa);
+        assert_eq!(sa.r2i.len(), m as usize);
+        assert_eq!(sa.r2i.get(0), 42);
+        assert_eq!(sa.r2i.get(m as usize - 1), 43);
+        assert_eq!(sa.ssa.get(0), 44);
+        assert_eq!(Ssa::header_info(pb), Some((m, n_ssa, need)));
+        drop(sa);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// ADR-060: truncated/inconsistent headers fail fast (no huge
+    /// allocation, no whole-file owned re-read on the mmap path).
+    #[test]
+    fn restore_rejects_truncated_headers() {
+        // Owned parser: header claims 2e9 entries, input is 28 bytes.
+        assert!(Ssa::restore_data(&header(2_000_000_000, 5)).is_none());
+        // Negative counts.
+        assert!(Ssa::restore_data(&header(-1, 5)).is_none());
+        // Mmap path: small file, huge claim -> Invalid -> None, and
+        // header_info reports the mismatch for diagnostics.
+        let path = tmp_path("trunc");
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&header(2_000_000_000, 5)).unwrap();
+        }
+        let pb = path.as_os_str().as_encoded_bytes();
+        assert!(Ssa::restore_mmap_or_file(pb).is_none());
+        assert_eq!(Ssa::header_info(pb), Some((2_000_000_000, 5, 28)));
+        let _ = std::fs::remove_file(&path);
+    }
 }
