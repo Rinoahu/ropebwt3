@@ -1,0 +1,4 @@
+# how to compile
+
+cargo clean --manifest-path ./app/Cargo.toml
+cargo build --release --manifest-path ./app/Cargo.toml
