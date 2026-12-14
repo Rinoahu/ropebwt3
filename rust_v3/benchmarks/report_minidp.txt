@@ -1,0 +1,90 @@
+====================================================================================================
+DP comparison: C BWA-SW vs Rust legacy BWA-SW vs Rust sw2 (minimap2-style, optimized) vs minimap2
+====================================================================================================
+Rust legacy = renamed bwa_sw_legacy (original DAWG DP, unchanged; still used by `sw`)
+Rust sw2    = minidp.rs + ksw2.rs: hash-subsampled minimizer seeds backward-searched
+              in the FM-index (SMEM fallback) -> colinear chaining DP -> segmented
+              banded 2-piece-affine Gotoh DP. Kernel = vectorized port of
+              minimap2's ksw2_extd2_sse (Suzuki-Kasahara anti-diagonal int8;
+              AVX2 32-lane path with SSE2/scalar fallbacks). Best chain only.
+minimap2    = 2.31-r1302, -ax map-ont (SSE ksw2_extd2_sse, minimizer hash index)
+
+TIMING (median wall, -t4):
+  L short (200x1kb queries, 18Mb ref):
+    Rust sw2      0.15s   28 MB
+    minimap2      0.32s  133 MB
+    C sw          0.57s   84 MB
+    Rust legacy   0.65s   56 MB
+  H100 long (100x20kb reads ~8% err, 100Mb ref):
+    Rust sw2      1.25s  143 MB
+    minimap2      1.51s  656 MB
+    C sw         11.80s  575 MB
+    Rust legacy  13.36s  394 MB
+
+sw2 vs legacy: 4.6x (short) / 10.0x (long). sw2 vs C: 4.1x / 8.9x.
+sw2 vs minimap2: 2.3x (short, index-load dominated), 1.13x (long);
+RSS 4.6x lower than minimap2 on H100.
+
+sw2 PROFILE (H100 long, CPU-s summed over threads; SW2_PROFILE=1):
+  initial (SMEM+multi+rowscan+scalar kernel): wall 6.44s
+    smem 7.19  multi 7.90  row 7.31  extract 0.54  kernel 2.19  (CPU 25.3s)
+  final: wall 1.25-1.33s
+    seed+locate 2.56  extract 1.37  kernel 0.44  chain 0.01     (CPU 4.4s, AVX2)
+
+AGREEMENT (primary locus):
+  L short: legacy==minimap2 exact start 198/199; sw2==legacy exact start
+    191/199 (rest: same locus, left soft-clip differences only).
+  H100 long: same stored-seq 100/100; start diff median -1bp (range -26..+4);
+    end diff median -70bp (right-end probe extension helps when the terminal
+    k-mer is error-free; otherwise clipped at last anchor — v1 limitation).
+
+CORRECTNESS:
+  ksw2 SSE kernel + scalar fallback: 600 random cases x4 param sets vs
+    brute-force full-matrix 2-piece Gotoh (score + ops rescore) — cargo test.
+  Rolling minimizer sketch == naive O(nk) sketch — cargo test.
+  Existing commands (legacy renamed module + transparent rank caching):
+    smoke/battery2/battery3/battery4 ALL OK vs C; bench_final unchanged.
+
+KNOWN sw2 LIMITATIONS (v1):
+  best chain only (no secondary/supplementary); anchor occ cap 256;
+  left segment global (no soft-clip trimming); right end via terminal
+  k-mer probe (fails if terminal k-mer has errors -> clipped);
+  scalar fallback on non-x86_64; SW2_PROFILE env-gated phase timings.
+
+====================================================================================================
+ADDENDUM: sw3 (WFA kernel, ADR-020)
+====================================================================================================
+sw3 = same seeding/chaining as sw2, segment DP = WFA (wfa.rs): 3-state
+(M/I/D) penalty wavefronts, gap-affine single-piece (match2/mis4/q4/e2,
+score-equivalent penalty transform), AVX2-vectorized LCP extension,
+scalar wavefront scheduling. KSW2 fallback if penalty cap exceeded.
+
+TIMING (median, -t4):
+  L short:  sw3 0.15s/29MB   sw2 0.15s/28MB   minimap2 0.32s/133MB
+  H100 long: sw3 2.50s/213MB  sw2 1.25s/143MB  minimap2 1.52s/656MB
+             (kernel CPU: WFA 5.1s vs KSW2-AVX2 0.44s — scalar wavefront
+              scheduling dominates; diagonal-vectorized wavefront, as in
+              WFA2-lib, is future work. Segments here are ~270bp at ~8%
+              divergence, where WFA's O(P^2) wavefront cells rival banded DP.)
+Agreement: H100 long same stored-seq 100/100 vs legacy; L exact-start
+191/199 vs legacy (same as sw2). Kernel verified vs brute-force Gotoh
+(400 cases x4 param sets + 4000-case sweep, score + ops rescore).
+
+====================================================================================================
+ADDENDUM 2: sw4 (WFA2 AVX2 diagonal-vectorized kernel, ADR-021)
+====================================================================================================
+sw4 = sw3 infrastructure with align_global_wfa2: wavefront transitions
+computed over groups of 8 diagonals with AVX2 epi32 ops (furthest-i
+arrays with sentinel padding for k+-1 neighbor loads), M/I/D states,
+diag-mismatch dep masks gathered scalarly per lane, per-lane AVX2 LCP
+extension. Scalar WFA (sw3) and SSE/scalar fallbacks retained.
+
+TIMING (median, -t4):
+  L short:   sw4 0.15s/29MB   sw3 0.15s   sw2 0.15s   minimap2 0.32s
+  H100 long: sw4 2.26s/218MB  sw3 2.50s   sw2 1.25s   minimap2 1.52s
+             (kernel CPU: WFA2-AVX2 4.0s vs scalar WFA 5.1s vs KSW2-AVX2 0.44s;
+              diagonal vectorization gains only 1.25x here because diag-dep
+              gathers, per-lane extensions and metadata fills remain scalar.
+              Segments ~270bp at ~8% divergence are not WFA's favorable regime.)
+Output: sw4 byte-identical to sw3 on L and H100 long. Kernel verified vs
+brute-force Gotoh (400 cases x4 params, score + ops rescore).
