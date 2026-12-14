@@ -1,0 +1,55 @@
+====================================================================================================
+Distant-homolog benchmark: all sw aligners vs identity (100 x 20kb substitution-only reads
+from 100Mb random reference; identity = 1 - 0.75*p_sub; correct = best hit on true
+stored-seq with start within 1kb of truth; -t4, single run per cell)
+====================================================================================================
+identity 95%:  Csw 6.23s/574MB 100/100 | legacy 8.16s/394MB 100/100 | sw2 1.38s/141MB 100/100
+               sw3 1.73s/157MB 100/100 | sw4 1.70s/161MB 100/100 | minimap2 1.69s/656MB 100/100
+identity 90%:  Csw 6.30s/574MB 100/100 | legacy 7.64s/394MB 100/100 | sw2 1.17s/146MB 100/100
+               sw3 5.46s/301MB 100/100 | sw4 3.98s/341MB 100/100 | minimap2 1.64s/656MB 100/100
+identity 85%:  Csw 6.14s/575MB 100/100 | legacy 8.07s/394MB 100/100 | sw2 1.09s/177MB 100/100
+               sw3 19.7s/1605MB 100/100 | sw4 14.7s/1979MB 100/100 | minimap2 1.48s/656MB 100/100
+identity 80%*: Csw 7.13s/575MB 100/100 | legacy 8.11s/394MB 100/100 | sw2 1.16s/183MB 100/100
+               sw3 1.40s/208MB 100/100 | sw4 1.22s/215MB 100/100 | minimap2 1.67s/657MB 100/100
+identity 70%*: Csw 14.94s/571MB 99 mapped/4 correct | legacy 24.28s/394MB 99/4
+               sw2 1.91s/176MB 73/100 | sw3 2.12s/221MB 73/100 | sw4 1.99s/236MB 73/100
+               minimap2 2.86s/1733MB 99 mapped/78 correct
+identity 50%*: Csw 14.97s/563MB 0/100 | legacy 24.93s/372MB 0/100 | sw2 1.60s/146MB 0/100
+               sw3 1.49s/146MB 0/100 | sw4 1.57s/146MB 0/100 | minimap2 1.30s/656MB 0/100
+identity 30%*: Csw 14.89s/563MB 0/100 | legacy 24.46s/372MB 0/100 | sw2 1.50s/141MB 0/100
+               sw3 1.49s/141MB 0/100 | sw4 1.66s/141MB 0/100 | minimap2 1.31s/656MB 0/100
+* sw2/sw3/sw4 rows after ADR-022+023 fixes (chain-evaluated seeding escalation
+  1/16->1/4->all minimizers->SMEM with max-diag-bin abstention gate;
+  WFA segment-length guard 1200bp -> KSW2).
+  Before fixes: sw2 @70% was 7/100 correct; sw3/sw4 @80% were 75s/8.4GB and
+  57s/11.4GB (O(P^2) wavefront storage on long segments between rare anchors);
+  @70% sw3/sw4 reached 16-19GB RSS.
+
+Findings:
+- >=85% identity: every aligner maps correctly; seed-based sw2/sw3/sw4 fastest
+  until WFA wavefront cost grows (~85% and below, now bounded by the guard).
+- 80%: all correct; minimap2 perfect too.
+- 70% (twilight for exact-seed methods): minimap2 maps 78% correctly (all
+  minimizers + chaining, at 1.7GB RSS); sw2-sw4 with escalation+abstention
+  gate map 73% correctly at 1.9-2.1s/<=262MB (100% before the speed gate,
+  ADR-023). Legacy/C BWA-SW emit hits for 99% of reads but only 4% are at
+  the true locus — spurious local alignments, the dangerous failure mode.
+- <=50% (incl. 30%, near the 25% random baseline): no aligner maps anything
+  (correct abstention by seed-based methods in 0.4-7s; BWA-SW burns 15-25s of
+  DP before emitting nothing).
+
+====================================================================================================
+ADDENDUM: 6Mbp reads at <50% identity (10 reads x 6Mb, 100Mb synthetic reference, ADR-024)
+====================================================================================================
+identity 50% (6Mb): minimap2 2.7s/980MB 0/10 | sw2 1.19s/140MB 0/10 | sw3 1.13s/140MB 0/10
+                    sw4 1.13s/140MB 0/10 | legacy-sw TIMEOUT 240s/15.8GB 0/10 | C-sw TIMEOUT 240s/20.9GB 0/10
+identity 30% (6Mb): minimap2 4.8s/982MB 0/10 | sw2 1.13s/140MB 0/10 | sw3 1.12s/140MB 0/10
+                    sw4 1.19s/140MB 0/10 | legacy/C not rerun (240s timeouts at 50% already;
+                    DAWG matrix for 6Mb queries is ~10GB/thread)
+Before ADR-024 fixes, sw2/sw3/sw4 at 50% took 469-487s (seed+locate 92% of CPU:
+1.09M backward searches + 203k single-row locates per read) and timed out at 600s at 30%.
+
+20kb sweep after ADR-024 (sw2/sw3/sw4): 80% 100/100 correct (0.90-0.98s);
+70% 71/100 correct (1.33-1.41s; minimap2 78/100 at 2.86s/1733MB);
+50% 0/100 (1.10-1.22s; minimap2 1.30s); 30% 0/100 (1.49-1.66s; minimap2 1.31s).
+H100 long (20kb, ~92% identity): sw2 0.74s, sw3 0.86s, sw4 0.83s (was 1.25/2.50/2.26s).
